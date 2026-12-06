@@ -62,7 +62,7 @@ jobs:
         run: |
           mkdir -p dist
           cp "build/${{ matrix.exe }}" dist/ 2>/dev/null || cp "build/Release/${{ matrix.exe }}" dist/
-          if [ -d assets ]; then cp -r assets dist/assets; fi
+          if [ -d build/assets ]; then cp -r build/assets dist/assets; elif [ -d build/Release/assets ]; then cp -r build/Release/assets dist/assets; fi
           if [ -f LICENSE ]; then cp LICENSE dist/; fi
 
       - name: Upload artifact
