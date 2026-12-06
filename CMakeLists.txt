@@ -30,6 +30,7 @@ if(BLENDER_EXECUTABLE AND EXISTS "${CMAKE_SOURCE_DIR}/assets/models/james.fbx")
     OUTPUT "${JAMES_GLB}"
     COMMAND ${CMAKE_COMMAND} -E make_directory "${CMAKE_BINARY_DIR}/generated/models"
     COMMAND "${BLENDER_EXECUTABLE}" --background --python "${CMAKE_SOURCE_DIR}/tools/convert_fbx_to_glb.py" -- "${CMAKE_SOURCE_DIR}/assets/models/james.fbx" "${JAMES_GLB}"
+    COMMAND ${CMAKE_COMMAND} -DGLB_PATH="${JAMES_GLB}" -P "${CMAKE_SOURCE_DIR}/tools/verify_glb.cmake"
     DEPENDS "${CMAKE_SOURCE_DIR}/assets/models/james.fbx" "${CMAKE_SOURCE_DIR}/tools/convert_fbx_to_glb.py"
     COMMENT "Converting James FBX to runtime GLB"
     VERBATIM)
