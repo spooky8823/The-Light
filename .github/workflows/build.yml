@@ -1,31 +1,124 @@
-# 1. Name of the workflow (displays in the Actions tab)
-name: Build The Light
+name: build
 
-# 2. Triggers: When should this run?
 on:
   push:
-    branches: [ "main" ]
+    branches: [main]
+    tags: ['v*']
   pull_request:
-    branches: [ "main" ]
+  workflow_dispatch:
 
-# 3. Jobs: What tasks should execute?
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   build:
-    
-    runs-on: ubuntu-latest
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: linux,   os: ubuntu-latest,  exe: thelight,     artifact: thelight-linux }
+          - { name: windows, os: windows-latest, exe: thelight.exe, artifact: thelight-windows,
+              cmake_args: "-DCMAKE_POLICY_DEFAULT_CMP0091=NEW -DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded" }
+          - { name: macos,   os: macos-latest,   exe: thelight,     artifact: thelight-macos }
 
-    # 4. Steps: Sequential commands or pre-built actions
     steps:
-      # Checks out your repository code so the workflow can access it
-      - name: Checkout code
-        uses: actions/checkout@v4
+      - uses: actions/checkout@v4
 
-      # Runs a single terminal command
-      - name: Run a one-line script
-        run: echo "Hello, GitHub Actions!"
-
-      # Runs multiple terminal commands using the pipe (|) symbol
-      - name: Run multi-line script
+      - name: Install Linux dependencies (raylib/GLFW needs X11 + GL headers)
+        if: runner.os == 'Linux'
         run: |
-          echo "Checking directory contents..."
-          ls -la
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential cmake ninja-build \
+            libgl1-mesa-dev libx11-dev libxrandr-dev libxinerama-dev \
+            libxcursor-dev libxi-dev libwayland-dev libxkbcommon-dev
+
+      - name: Cache FetchContent downloads
+        uses: actions/cache@v4
+        with:
+          path: build/_deps
+          key: deps-${{ runner.os }}-${{ hashFiles('CMakeLists.txt') }}
+
+      - name: Configure (Release)
+        run: cmake -B build -DCMAKE_BUILD_TYPE=Release ${{ matrix.cmake_args }}
+
+      - name: Build
+        run: cmake --build build --config Release --parallel
+
+      - name: Collect package
+        shell: bash
+        run: |
+          mkdir -p dist
+          # single-config generators put the exe in build/, MSVC puts it in build/Release/
+          cp "build/${{ matrix.exe }}" dist/ 2>/dev/null || cp "build/Release/${{ matrix.exe }}" dist/
+          if [ -d assets ]; then cp -r assets dist/assets; fi
+          if [ -f LICENSE ]; then cp LICENSE dist/; fi
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.artifact }}
+          path: dist/
+          if-no-files-found: error
+
+  # Memory-safety check: Debug build with AddressSanitizer + UndefinedBehaviorSanitizer
+  # (the CMakeLists enables them automatically for Debug). Also runs the pure terrain
+  # math headlessly, since the GUI cannot run on a CI runner.
+  sanitizers:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential cmake ninja-build \
+            libgl1-mesa-dev libx11-dev libxrandr-dev libxinerama-dev \
+            libxcursor-dev libxi-dev libwayland-dev libxkbcommon-dev
+
+      - name: Build Debug with ASan + UBSan
+        run: |
+          cmake -B build-debug -G Ninja -DCMAKE_BUILD_TYPE=Debug
+          cmake --build build-debug --parallel
+
+      - name: Headless world-math test under sanitizers
+        run: |
+          cat > /tmp/world_test.cpp <<'CPP'
+          #include "world.hpp"
+          #include <cstdio>
+          #include <cmath>
+          int main() {
+              for (int x = -4000; x <= 4000; x += 25)
+                  for (int z = -4000; z <= 4000; z += 25) {
+                      double h = world::terrainH(x, z);
+                      if (!std::isfinite(h) || h < -50 || h > 800) { std::printf("bad height %f at %d,%d\n", h, x, z); return 1; }
+                  }
+              std::puts("world math ok");
+              return 0;
+          }
+          CPP
+          g++ -std=c++20 -fsanitize=address,undefined -I src /tmp/world_test.cpp -o /tmp/world_test
+          /tmp/world_test
+
+  # Pushing a tag like v0.1.0 publishes a ready-to-run Windows .exe (zipped with assets) as a GitHub Release.
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [build, sanitizers]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: thelight-windows
+          path: thelight-windows
+      - name: Zip
+        run: cd thelight-windows && zip -r ../TheLight-windows-${{ github.ref_name }}.zip .
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: TheLight-windows-${{ github.ref_name }}.zip
+          generate_release_notes: true
