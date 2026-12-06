@@ -24,3 +24,7 @@ if(CMAKE_BUILD_TYPE STREQUAL "Debug" AND NOT MSVC)
   target_compile_options(thelight PRIVATE -fsanitize=address,undefined -fno-omit-frame-pointer)
   target_link_options(thelight PRIVATE -fsanitize=address,undefined)
 endif()
+
+# Copy assets/ next to the executable so GetApplicationDirectory()/assets works
+add_custom_command(TARGET thelight POST_BUILD
+  COMMAND ${CMAKE_COMMAND} -E copy_directory ${CMAKE_SOURCE_DIR}/assets $<TARGET_FILE_DIR:thelight>/assets)
