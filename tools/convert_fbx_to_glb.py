@@ -22,7 +22,6 @@ bpy.ops.object.delete(use_global=False)
 
 bpy.ops.import_scene.fbx(
     filepath=fbx_path,
-    use_anim=True,
     automatic_bone_orientation=False,
     use_image_search=True,
 )
