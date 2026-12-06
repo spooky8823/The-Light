@@ -1,5 +1,4 @@
-// James: a skinned, animated glTF character (RAII). Falls back gracefully if files are missing,
-// so the game still runs with the placeholder capsule until you drop the assets in.
+// James: a skinned, animated GLB character loaded directly by raylib (RAII).
 #pragma once
 #include <raylib.h>
 
