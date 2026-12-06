@@ -146,6 +146,7 @@ public:
     void draw(Color tint) const {
         for (const auto& entry : chunks_) entry.second->draw(tint);
     }
+    void clear() { chunks_.clear(); }
     size_t count() const { return chunks_.size(); }
 
 private:
@@ -267,7 +268,13 @@ int main() {
             (unsigned char)(125 + 130 * day), 255
         };
         chunks.draw(tint);
-        james.draw(pos, yaw);
+        // James is drawn unlit, so tint him like the terrain (a little brighter at night so he stays readable).
+        const Color jamesTint{
+            (unsigned char)(105 + 150 * day),
+            (unsigned char)(120 + 135 * day),
+            (unsigned char)(160 + 95 * day), 255
+        };
+        james.draw(pos, yaw, jamesTint);
 
         const Vector3 lp{
             (float)world::SPOT_A.x,
@@ -294,6 +301,8 @@ int main() {
         EndDrawing();
     }
 
+    james.release();      // free GPU resources while the GL context still exists
+    chunks.clear();
     UnloadTexture(glow);
     CloseWindow();
     return 0;

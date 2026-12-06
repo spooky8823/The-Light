@@ -1,12 +1,44 @@
 // James: load and render the committed skinned GLB model with optional GLB animations.
 #pragma once
 #include <raylib.h>
+#include <raymath.h>
 
 #include <algorithm>
 #include <cctype>
 #include <cmath>
+#include <cstring>
 #include <initializer_list>
 #include <string>
+
+
+// ---------------------------------------------------------------------------------------------
+// Armature fix. james.glb's root "Armature" node is rotX(90 deg) * scale(0.01) (centimetre
+// FBX/Mixamo-style export). raylib 5.5 handles that inconsistently:
+//   * it bakes the node transform into the mesh vertices  -> a 1.8 cm tall mesh lying on its back
+//   * it keeps the bind pose in world metres (scale 0.01)  -> skeleton does not match the mesh
+//   * it leaves animation poses in the Armature's own cm space -> skinning explodes (+-16000 m)
+// The result is a model that is invisible in game. These helpers put mesh, bind pose and animation
+// poses back in one consistent space (world metres, Y up). They only run when the problem is
+// detected, so a model exported with applied transforms (Armature scale 1) is left untouched.
+// ---------------------------------------------------------------------------------------------
+inline void unbakeArmatureFromMesh(Mesh& m) {
+    constexpr float S = 100.0f;                                // inverse of the 0.01 scale
+    for (int i = 0; i < m.vertexCount; ++i) {
+        float* v = &m.vertices[3 * i];
+        const float x = v[0], y = v[1], z = v[2];
+        v[0] = S * x; v[1] = S * z; v[2] = -S * y;             // inverse of rotX(90 deg)
+        if (m.normals) {
+            float* n = &m.normals[3 * i];
+            const float nx = n[0], ny = n[1], nz = n[2];
+            n[0] = nx; n[1] = nz; n[2] = -ny;
+        }
+    }
+    const size_t bytes = (size_t)m.vertexCount * 3 * sizeof(float);
+    if (m.animVertices) std::memcpy(m.animVertices, m.vertices, bytes);
+    if (m.animNormals && m.normals) std::memcpy(m.animNormals, m.normals, bytes);
+    UpdateMeshBuffer(m, 0, m.vertices, (int)bytes, 0);                  // positions
+    if (m.normals) UpdateMeshBuffer(m, 2, m.normals, (int)bytes, 0);    // normals
+}
 
 class Character {
 public:
@@ -37,7 +69,20 @@ public:
         TraceLog(LOG_INFO, "JAMES: loaded %s (%d meshes, %d materials, %d bones)",
                  modelPath.c_str(), model_.meshCount, model_.materialCount, model_.boneCount);
 
-        const BoundingBox bounds = GetModelBoundingBox(model_);
+        BoundingBox bounds = GetModelBoundingBox(model_);
+        bool armatureBaked = false;
+        {
+            const float extent = std::max({bounds.max.x - bounds.min.x,
+                                           bounds.max.y - bounds.min.y,
+                                           bounds.max.z - bounds.min.z});
+            if (extent < 0.05f && model_.boneCount > 0) {      // a person that is < 5 cm across
+                TraceLog(LOG_WARNING, "JAMES: mesh is only %.4f m across (baked cm Armature); fixing units", extent);
+                for (int i = 0; i < model_.meshCount; ++i) unbakeArmatureFromMesh(model_.meshes[i]);
+                bounds = GetModelBoundingBox(model_);
+                armatureBaked = true;
+            }
+        }
+
         const float height = bounds.max.y - bounds.min.y;
         if (height > 0.0001f) {
             scale_ = 1.8f / height;
@@ -46,17 +91,16 @@ public:
             TraceLog(LOG_WARNING, "JAMES: model has a zero-height bounding box; using scale 1");
         }
 
-        // Center the imported mesh around the player and place its feet on the floor.
-        center_ = {
-            (bounds.min.x + bounds.max.x) * 0.5f,
-            (bounds.min.y + bounds.max.y) * 0.5f,
-            (bounds.min.z + bounds.max.z) * 0.5f
-        };
+        // The model origin is already at his feet / centre line, so only lift by the lowest point.
+        // (The bind-pose box is T-pose wide and hands-forward, so centring on it would shift him sideways.)
+        center_ = {0.0f, 0.0f, 0.0f};
         footOffset_ = -bounds.min.y * scale_;
 
         const std::string& animationSource =
             FileExists(animationPath.c_str()) ? animationPath : modelPath;
         anims_ = LoadModelAnimations(animationSource.c_str(), &animCount_);
+
+        if (armatureBaked && animCount_ > 0 && anims_ != nullptr) fixSkeletonUnits();
 
         if (animCount_ > 0 && anims_ != nullptr) {
             for (int i = 0; i < animCount_; ++i) {
@@ -77,6 +121,11 @@ public:
         clips_[(int)Clip::Run] = find({"run", "jog"});
         clips_[(int)Clip::Sprint] = find({"sprint", "fast run"});
 
+        // James ships with Idle / Walk / Run only. Fall back down the chain so every state animates:
+        // Sprint -> Run (played faster), Run -> Walk, Walk -> Idle.
+        if (clips_[(int)Clip::Run] < 0)    clips_[(int)Clip::Run]    = clips_[(int)Clip::Walk];
+        if (clips_[(int)Clip::Sprint] < 0) clips_[(int)Clip::Sprint] = clips_[(int)Clip::Run];
+
         // If the GLB has animations but none are named "idle", use its first
         // compatible clip as the idle fallback so the animation system still works.
         if (animCount_ > 0 && clips_[(int)Clip::Idle] < 0) {
@@ -92,6 +141,9 @@ public:
 
     bool loaded() const { return loaded_; }
 
+    // Free GPU resources explicitly. Must be called BEFORE CloseWindow() (the GL context is gone after it).
+    void release() { unload(); }
+
     void update(float dt, Clip requested) {
         if (!loaded_ || animCount_ <= 0 || anims_ == nullptr) return;
 
@@ -103,14 +155,17 @@ public:
             currentAnimation_ = index;
             animationTime_ = 0.0f;
         }
-        animationTime_ += dt;
+        // Sprint reuses the Run clip when there is no dedicated sprint clip, so play it faster.
+        const bool sharedSprint = requested == Clip::Sprint && clips_[(int)Clip::Sprint] == clips_[(int)Clip::Run];
+        animationTime_ += dt * (sharedSprint ? 1.45f : 1.0f);
 
         const int frameCount = std::max(1, anims_[currentAnimation_].frameCount);
         const int frame = (int)(animationTime_ * 60.0f) % frameCount;
         UpdateModelAnimation(model_, anims_[currentAnimation_], frame);
     }
 
-    void draw(Vector3 position, float yawRadians) const {
+    // tint multiplies the model's textures: use it to match the day/night colour of the world.
+    void draw(Vector3 position, float yawRadians, Color tint = WHITE) const {
         if (!loaded_) return;
 
         // Rotate the horizontal center offset with James, keeping him over the
@@ -125,10 +180,24 @@ public:
             position.z - offsetZ
         };
         DrawModelEx(model_, modelOrigin, {0, 1, 0}, yawRadians * RAD2DEG,
-                    {scale_, scale_, scale_}, WHITE);
+                    {scale_, scale_, scale_}, tint);
     }
 
 private:
+    // Skeleton side of the Armature fix: bring bind pose + every animation frame into world metres with
+    // unit scale, so skinning (animPose * inverse(bindPose)) becomes a pure rigid motion.
+    void fixSkeletonUnits() {
+        const Quaternion armatureRot = QuaternionFromAxisAngle({1, 0, 0}, 90.0f * DEG2RAD);
+        for (int b = 0; b < model_.boneCount; ++b) model_.bindPose[b].scale = {1.0f, 1.0f, 1.0f};
+        for (int a = 0; a < animCount_; ++a)
+            for (int f = 0; f < anims_[a].frameCount; ++f)
+                for (int b = 0; b < anims_[a].boneCount; ++b) {
+                    Transform& t = anims_[a].framePoses[f][b];
+                    t.translation = Vector3Scale(Vector3RotateByQuaternion(t.translation, armatureRot), 0.01f);
+                    t.rotation = QuaternionMultiply(armatureRot, t.rotation);
+                }
+    }
+
     int find(std::initializer_list<const char*> names) const {
         for (const char* needle : names) {
             for (int i = 0; i < animCount_; ++i) {
