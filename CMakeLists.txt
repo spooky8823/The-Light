@@ -1,0 +1,22 @@
+cmake_minimum_required(VERSION 3.20)
+project(TheLight LANGUAGES CXX)
+set(CMAKE_CXX_STANDARD 20)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+if(NOT CMAKE_BUILD_TYPE)
+  set(CMAKE_BUILD_TYPE Debug)
+endif()
+
+include(FetchContent)
+set(BUILD_EXAMPLES OFF CACHE BOOL "" FORCE)
+FetchContent_Declare(raylib GIT_REPOSITORY https://github.com/raysan5/raylib.git GIT_TAG 5.5 GIT_SHALLOW TRUE)
+FetchContent_MakeAvailable(raylib)
+
+add_executable(thelight src/main.cpp)
+target_link_libraries(thelight PRIVATE raylib)
+target_compile_options(thelight PRIVATE -Wall -Wextra -Wpedantic)
+
+# Memory safety: ASan + UBSan in Debug builds
+if(CMAKE_BUILD_TYPE STREQUAL "Debug")
+  target_compile_options(thelight PRIVATE -fsanitize=address,undefined -fno-omit-frame-pointer)
+  target_link_options(thelight PRIVATE -fsanitize=address,undefined)
+endif()
