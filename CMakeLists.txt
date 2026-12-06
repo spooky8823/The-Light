@@ -13,10 +13,14 @@ FetchContent_MakeAvailable(raylib)
 
 add_executable(thelight src/main.cpp)
 target_link_libraries(thelight PRIVATE raylib)
-target_compile_options(thelight PRIVATE -Wall -Wextra -Wpedantic)
+if(MSVC)
+  target_compile_options(thelight PRIVATE /W3)
+else()
+  target_compile_options(thelight PRIVATE -Wall -Wextra -Wpedantic)
+endif()
 
 # Memory safety: ASan + UBSan in Debug builds
-if(CMAKE_BUILD_TYPE STREQUAL "Debug")
+if(CMAKE_BUILD_TYPE STREQUAL "Debug" AND NOT MSVC)
   target_compile_options(thelight PRIVATE -fsanitize=address,undefined -fno-omit-frame-pointer)
   target_link_options(thelight PRIVATE -fsanitize=address,undefined)
 endif()
