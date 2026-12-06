@@ -1,9 +1,11 @@
-// James: a skinned, animated GLB character loaded directly by raylib (RAII).
+// James: load and render the committed skinned GLB model with optional GLB animations.
 #pragma once
 #include <raylib.h>
 
 #include <algorithm>
 #include <cctype>
+#include <cmath>
+#include <initializer_list>
 #include <string>
 
 class Character {
@@ -15,82 +17,154 @@ public:
     Character(const Character&) = delete;
     Character& operator=(const Character&) = delete;
 
-    // modelPath: the character .glb. animPath: the Universal Animation Library .glb (same rig).
-    bool load(const std::string& modelPath, const std::string& animPath) {
+    // The model is required. If animations.glb is absent, animations embedded in
+    // james.glb are used. A model without animations is still drawn in its bind pose.
+    bool load(const std::string& modelPath, const std::string& animationPath) {
         unload();
+
         if (!FileExists(modelPath.c_str())) {
-            TraceLog(LOG_WARNING, "JAMES: model not found: %s (using placeholder)", modelPath.c_str());
+            TraceLog(LOG_ERROR, "JAMES: model file does not exist: %s", modelPath.c_str());
             return false;
         }
+
         model_ = LoadModel(modelPath.c_str());
-        if (model_.meshCount == 0) { TraceLog(LOG_WARNING, "JAMES: model failed to load"); model_ = Model{}; return false; }
+        if (model_.meshCount <= 0 || model_.meshes == nullptr) {
+            TraceLog(LOG_ERROR, "JAMES: raylib could not load a mesh from %s", modelPath.c_str());
+            model_ = Model{};
+            return false;
+        }
         loaded_ = true;
+        TraceLog(LOG_INFO, "JAMES: loaded %s (%d meshes, %d materials, %d bones)",
+                 modelPath.c_str(), model_.meshCount, model_.materialCount, model_.boneCount);
 
-        // Auto-fit: scale to 1.8 m tall and put the feet on the ground, whatever units the file uses.
-        const BoundingBox bb = GetModelBoundingBox(model_);
-        const float h = bb.max.y - bb.min.y;
-        scale_ = (h > 1e-4f) ? 1.8f / h : 1.0f;
-        footOffset_ = -bb.min.y * scale_;
+        const BoundingBox bounds = GetModelBoundingBox(model_);
+        const float height = bounds.max.y - bounds.min.y;
+        if (height > 0.0001f) {
+            scale_ = 1.8f / height;
+        } else {
+            scale_ = 1.0f;
+            TraceLog(LOG_WARNING, "JAMES: model has a zero-height bounding box; using scale 1");
+        }
 
-        // Animations may live in their own file (Quaternius UAL) or inside the character file (Kenney).
-        const std::string& animSrc = FileExists(animPath.c_str()) ? animPath : modelPath;
-        {
-            anims_ = LoadModelAnimations(animSrc.c_str(), &animCount_);
-            for (int i = 0; i < animCount_; i++)
-                TraceLog(LOG_INFO, "JAMES: anim[%d] = %s (%d frames, %d bones)", i, anims_[i].name, anims_[i].frameCount, anims_[i].boneCount);
-            if (animCount_ > 0 && anims_[0].boneCount != model_.boneCount) {
-                TraceLog(LOG_WARNING, "JAMES: rig mismatch (model %d bones, anims %d) -> animation disabled", model_.boneCount, anims_[0].boneCount);
-                UnloadModelAnimations(anims_, animCount_);
-                anims_ = nullptr; animCount_ = 0;
+        // Center the imported mesh around the player and place its feet on the floor.
+        center_ = {
+            (bounds.min.x + bounds.max.x) * 0.5f,
+            (bounds.min.y + bounds.max.y) * 0.5f,
+            (bounds.min.z + bounds.max.z) * 0.5f
+        };
+        footOffset_ = -bounds.min.y * scale_;
+
+        const std::string& animationSource =
+            FileExists(animationPath.c_str()) ? animationPath : modelPath;
+        anims_ = LoadModelAnimations(animationSource.c_str(), &animCount_);
+
+        if (animCount_ > 0 && anims_ != nullptr) {
+            for (int i = 0; i < animCount_; ++i) {
+                TraceLog(LOG_INFO, "JAMES: animation %d: %s (%d frames, %d bones)",
+                         i, anims_[i].name, anims_[i].frameCount, anims_[i].boneCount);
+                if (!IsModelAnimationValid(model_, anims_[i])) {
+                    TraceLog(LOG_WARNING, "JAMES: animation %d is not compatible with this model", i);
+                }
             }
-            clip_[(int)Clip::Idle]   = find({"idle"});
-            clip_[(int)Clip::Walk]   = find({"walk"});
-            clip_[(int)Clip::Run]    = find({"jog", "run"});
-            clip_[(int)Clip::Sprint] = find({"sprint"});
-            if (animCount_ == 0) TraceLog(LOG_WARNING, "JAMES: no animations found in %s (T-pose only)", animSrc.c_str());
+        } else {
+            animCount_ = 0;
+            anims_ = nullptr;
+            TraceLog(LOG_WARNING, "JAMES: no compatible animation data found; model will use its static pose");
+        }
+
+        clips_[(int)Clip::Idle] = find({"idle"});
+        clips_[(int)Clip::Walk] = find({"walk"});
+        clips_[(int)Clip::Run] = find({"run", "jog"});
+        clips_[(int)Clip::Sprint] = find({"sprint", "fast run"});
+
+        // If the GLB has animations but none are named "idle", use its first
+        // compatible clip as the idle fallback so the animation system still works.
+        if (animCount_ > 0 && clips_[(int)Clip::Idle] < 0) {
+            for (int i = 0; i < animCount_; ++i) {
+                if (IsModelAnimationValid(model_, anims_[i])) {
+                    clips_[(int)Clip::Idle] = i;
+                    break;
+                }
+            }
         }
         return true;
     }
 
     bool loaded() const { return loaded_; }
 
-    void update(float dt, Clip want) {
-        if (!loaded_ || animCount_ == 0) return;
-        int idx = clip_[(int)want];
-        if (idx < 0) idx = clip_[(int)Clip::Idle];       // missing clip -> idle
-        if (idx < 0) return;
-        if (idx != current_) { current_ = idx; time_ = 0; }
-        time_ += dt;
-        const ModelAnimation& a = anims_[current_];
-        const int frame = (int)(time_ * (1000.0f / 17.0f)) % std::max(1, a.frameCount);   // raylib samples glTF at ~17 ms/frame
-        UpdateModelAnimation(model_, a, frame);
+    void update(float dt, Clip requested) {
+        if (!loaded_ || animCount_ <= 0 || anims_ == nullptr) return;
+
+        int index = clips_[(int)requested];
+        if (index < 0) index = clips_[(int)Clip::Idle];
+        if (index < 0 || !IsModelAnimationValid(model_, anims_[index])) return;
+
+        if (index != currentAnimation_) {
+            currentAnimation_ = index;
+            animationTime_ = 0.0f;
+        }
+        animationTime_ += dt;
+
+        const int frameCount = std::max(1, anims_[currentAnimation_].frameCount);
+        const int frame = (int)(animationTime_ * 60.0f) % frameCount;
+        UpdateModelAnimation(model_, anims_[currentAnimation_], frame);
     }
 
-    void draw(Vector3 pos, float yawRad) const {
+    void draw(Vector3 position, float yawRadians) const {
         if (!loaded_) return;
-        DrawModelEx(model_, {pos.x, pos.y + footOffset_, pos.z}, {0, 1, 0}, yawRad * RAD2DEG, {scale_, scale_, scale_}, WHITE);
+
+        // Rotate the horizontal center offset with James, keeping him over the
+        // gameplay position even when the imported asset has an offset origin.
+        const float c = std::cos(yawRadians);
+        const float s = std::sin(yawRadians);
+        const float offsetX = (center_.x * c + center_.z * s) * scale_;
+        const float offsetZ = (-center_.x * s + center_.z * c) * scale_;
+        const Vector3 modelOrigin{
+            position.x - offsetX,
+            position.y + footOffset_,
+            position.z - offsetZ
+        };
+        DrawModelEx(model_, modelOrigin, {0, 1, 0}, yawRadians * RAD2DEG,
+                    {scale_, scale_, scale_}, WHITE);
     }
 
 private:
-    int find(std::initializer_list<const char*> needles) const {
-        for (const char* n : needles)
-            for (int i = 0; i < animCount_; i++) {
-                std::string s = anims_[i].name;
-                std::transform(s.begin(), s.end(), s.begin(), [](unsigned char c) { return (char)std::tolower(c); });
-                if (s.find(n) != std::string::npos) return i;
+    int find(std::initializer_list<const char*> names) const {
+        for (const char* needle : names) {
+            for (int i = 0; i < animCount_; ++i) {
+                if (!IsModelAnimationValid(model_, anims_[i])) continue;
+                std::string name = anims_[i].name;
+                std::transform(name.begin(), name.end(), name.begin(),
+                    [](unsigned char ch) { return (char)std::tolower(ch); });
+                if (name.find(needle) != std::string::npos) return i;
             }
+        }
         return -1;
     }
+
     void unload() {
-        if (anims_) UnloadModelAnimations(anims_, animCount_);
+        if (anims_ != nullptr && animCount_ > 0) UnloadModelAnimations(anims_, animCount_);
         if (loaded_) UnloadModel(model_);
-        anims_ = nullptr; animCount_ = 0; loaded_ = false; model_ = Model{};
+        anims_ = nullptr;
+        animCount_ = 0;
+        loaded_ = false;
+        model_ = Model{};
+        currentAnimation_ = -1;
+        animationTime_ = 0.0f;
+        scale_ = 1.0f;
+        footOffset_ = 0.0f;
+        center_ = {};
+        for (int& clip : clips_) clip = -1;
     }
 
     Model model_{};
     ModelAnimation* anims_ = nullptr;
-    int animCount_ = 0, current_ = -1;
-    int clip_[(int)Clip::Count] = {-1, -1, -1, -1};
-    float time_ = 0, scale_ = 1, footOffset_ = 0;
+    int animCount_ = 0;
+    int currentAnimation_ = -1;
+    int clips_[(int)Clip::Count] = {-1, -1, -1, -1};
+    float animationTime_ = 0.0f;
+    float scale_ = 1.0f;
+    float footOffset_ = 0.0f;
+    Vector3 center_{};
     bool loaded_ = false;
 };
