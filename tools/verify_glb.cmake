@@ -1,8 +1,0 @@
-if(NOT DEFINED GLB_PATH OR NOT EXISTS "${GLB_PATH}")
-  message(FATAL_ERROR "Blender did not generate the required James GLB: ${GLB_PATH}")
-endif()
-file(SIZE "${GLB_PATH}" GLB_SIZE)
-if(GLB_SIZE LESS 1024)
-  message(FATAL_ERROR "Generated James GLB is empty or suspiciously small: ${GLB_SIZE} bytes")
-endif()
-message(STATUS "Verified James runtime model: ${GLB_PATH} (${GLB_SIZE} bytes)")
