@@ -1,9 +1,9 @@
 # James character asset
 
-- `james.fbx` is the authored source model.
-- The CMake build converts it to `james.glb` using Blender because raylib 5.5 loads glTF/GLB, not FBX directly.
-- The generated GLB is copied beside the game executable to `assets/models/james.glb`.
-- If the FBX contains a compatible armature and animation clips, the GLB export preserves them. The runtime searches clip names for idle, walk, jog/run, and sprint.
-- `animations.glb` remains an optional separate animation file; if it is absent, the runtime checks the generated `james.glb`.
+- `james.glb` is the runtime character model. It is committed here and loaded directly by raylib; no Blender installation or build-time conversion is needed.
+- `james.fbx`, if retained, is the editable source asset only. The game does not read it.
+- The runtime scales the model to approximately 1.8 metres tall and places its feet on the ground.
+- Animations embedded in `james.glb` are loaded from that same file. The runtime searches clip names for idle, walk, jog/run, and sprint.
+- If the model fails to load, the game exits with a clear error instead of silently substituting the old procedural character.
 
-Install Blender and reconfigure CMake to generate the runtime model. Without Blender, the game still builds and uses the procedural James fallback.
+Keep `james.glb` at this exact path: `assets/models/james.glb`.
