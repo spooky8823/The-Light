@@ -13,8 +13,17 @@ FetchContent_MakeAvailable(raylib)
 
 # raylib loads glTF/GLB at runtime, not FBX. Convert the authored FBX to GLB
 # when Blender is available; CI installs Blender so release packages include James.
-find_program(BLENDER_EXECUTABLE NAMES blender Blender
-  PATHS "/Applications/Blender.app/Contents/MacOS")
+find_program(BLENDER_EXECUTABLE
+  NAMES blender blender.exe Blender
+  HINTS
+    "$ENV{ProgramFiles}/Blender Foundation/Blender 5.3"
+    "$ENV{ProgramFiles}/Blender Foundation/Blender 5.2"
+    "$ENV{ProgramFiles}/Blender Foundation/Blender 4.5"
+    "$ENV{ProgramFiles}/Blender Foundation/Blender 4.4"
+    "/Applications/Blender.app/Contents/MacOS"
+    "/opt/homebrew/bin"
+    "/usr/bin"
+  PATH_SUFFIXES "Blender 5.3" "Blender 5.2" "Blender 4.5" "Blender 4.4")
 set(JAMES_GLB "${CMAKE_BINARY_DIR}/generated/models/james.glb")
 if(BLENDER_EXECUTABLE AND EXISTS "${CMAKE_SOURCE_DIR}/assets/models/james.fbx")
   add_custom_command(
