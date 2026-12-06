@@ -143,7 +143,7 @@ int main() {
     {
         const std::string dir = std::string(GetApplicationDirectory()) + "assets/models/";
         if (!james.load(dir + "james.glb", dir + "animations.glb")) {
-            TraceLog(LOG_FATAL, "JAMES: required FBX-converted model is missing or failed to load: %s", (dir + "james.glb").c_str());
+            TraceLog(LOG_FATAL, "JAMES: required assets/models/james.glb is missing or failed to load: %s", (dir + "james.glb").c_str());
             CloseWindow();
             return 1;
         }
@@ -210,7 +210,7 @@ int main() {
         // terrain colours are baked for daylight; tint them down to a dim blue at night
         const Color tint{(unsigned char)(70 + 185 * day), (unsigned char)(85 + 170 * day), (unsigned char)(125 + 130 * day), 255};
         chunks.draw(tint);
-        // The authored James FBX is converted to GLB at build time and is mandatory at runtime.
+        // Draw the committed GLB character model.
         james.draw(pos, yaw);
 
         // The Light: big, bright, additive, fades out in daylight. Visible from far away.
