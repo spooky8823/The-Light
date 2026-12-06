@@ -27,23 +27,14 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install Blender (Windows)
-        if: runner.os == 'Windows'
-        shell: pwsh
-        run: choco install blender --no-progress
-
-      - name: Install Linux dependencies and Blender
+      - name: Install Linux dependencies
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            blender build-essential cmake ninja-build \
+            build-essential cmake ninja-build \
             libgl1-mesa-dev libx11-dev libxrandr-dev libxinerama-dev \
             libxcursor-dev libxi-dev libwayland-dev libxkbcommon-dev
-
-      - name: Install Blender (macOS)
-        if: runner.os == 'macOS'
-        run: brew install --cask blender
 
       - name: Cache FetchContent downloads
         uses: actions/cache@v4
@@ -73,17 +64,16 @@ jobs:
           if-no-files-found: error
 
   # Memory-safety check: Debug build with AddressSanitizer + UndefinedBehaviorSanitizer.
-  # Blender is installed here too because the authored James FBX is mandatory.
   sanitizers:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install dependencies and Blender
+      - name: Install dependencies
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            blender build-essential cmake ninja-build \
+            build-essential cmake ninja-build \
             libgl1-mesa-dev libx11-dev libxrandr-dev libxinerama-dev \
             libxcursor-dev libxi-dev libwayland-dev libxkbcommon-dev
 
