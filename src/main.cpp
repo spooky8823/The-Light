@@ -139,6 +139,7 @@ void drawTris(const std::vector<pj::Tri>& tris) {
             rlVertex3f(v.p.x, v.p.y, v.p.z);
         }
     rlEnd();
+    rlDrawRenderBatchActive();   // draw NOW, while culling is still off (GL state changes apply immediately, draws are batched)
     rlEnableBackfaceCulling();
 }
 
