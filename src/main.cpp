@@ -2,7 +2,6 @@
 // day/night cycle, and the Light. C++20 + raylib. Memory safety via RAII; no raw new/delete.
 #include <raylib.h>
 #include <raymath.h>
-#include <rlgl.h>
 
 #include <algorithm>
 #include <cmath>
@@ -14,7 +13,6 @@
 #include <string>
 
 #include "character.hpp"
-#include "james_proc.hpp"
 #include "world.hpp"
 
 namespace {
@@ -129,20 +127,6 @@ Color lerpColor(Color a, Color b, float t) {
                  (unsigned char)(a.b + (b.b - a.b) * t), 255};
 }
 
-// Submit pre-lit triangles (per-vertex colours baked by pj::Man) with culling off.
-void drawTris(const std::vector<pj::Tri>& tris) {
-    rlDisableBackfaceCulling();
-    rlBegin(RL_TRIANGLES);
-    for (const pj::Tri& t : tris)
-        for (const pj::Vtx& v : t.v) {
-            rlColor4ub(v.r, v.g, v.b, 255);
-            rlVertex3f(v.p.x, v.p.y, v.p.z);
-        }
-    rlEnd();
-    rlDrawRenderBatchActive();   // draw NOW, while culling is still off (GL state changes apply immediately, draws are batched)
-    rlEnableBackfaceCulling();
-}
-
 }  // namespace
 
 int main() {
@@ -158,10 +142,13 @@ int main() {
     Character james;
     {
         const std::string dir = std::string(GetApplicationDirectory()) + "assets/models/";
-        james.load(dir + "james.glb", dir + "animations.glb");
+        if (!james.load(dir + "james.glb", dir + "animations.glb")) {
+            TraceLog(LOG_FATAL, "JAMES: required FBX-converted model is missing or failed to load: %s", (dir + "james.glb").c_str());
+            CloseWindow();
+            return 1;
+        }
     }
     Character::Clip clip = Character::Clip::Idle;
-    pj::Man procJames;   // used when no james.glb is present
     Vector3 pos{11, (float)world::terrainH(11, -5), -5};
     float vy = 0, yaw = 0, camYaw = 0, camPitch = 0.35f, camDist = 7.0f;
     float hour = 21.5f;                       // start at night so the Light is visible
@@ -190,7 +177,6 @@ int main() {
                    ? (IsKeyDown(KEY_LEFT_SHIFT) ? Character::Clip::Sprint : Character::Clip::Run)
                    : Character::Clip::Idle;
         james.update(dt, clip);
-        procJames.update(dt, (mv.x != 0 || mv.y != 0) ? speed : 0.0f);   // procedural walk cycle
         const float ground = (float)world::terrainH(pos.x, pos.z);
         vy -= 22.0f * dt;
         pos.y += vy * dt;
@@ -225,24 +211,8 @@ int main() {
         // terrain colours are baked for daylight; tint them down to a dim blue at night
         const Color tint{(unsigned char)(70 + 185 * day), (unsigned char)(85 + 170 * day), (unsigned char)(125 + 130 * day), 255};
         chunks.draw(tint);
-        // placeholder James (swap for a glTF model + animations in M2)
-        if (james.loaded()) {
-            james.draw(pos, yaw);
-        } else {
-            // Light from the sky model: warm sun by day, dim blue moon at night.
-            pj::Light lt;
-            const pj::V3 sunV{std::cos(sunA) * 0.9f, std::max(sunH, 0.0f) + 0.15f, 0.35f};
-            const pj::V3 moonV{-0.4f, 0.7f, 0.3f};
-            lt.dir = {moonV.x + (sunV.x - moonV.x) * day, moonV.y + (sunV.y - moonV.y) * day, moonV.z + (sunV.z - moonV.z) * day};
-            const float dd[3] = {1.0f, 0.95f, 0.85f}, dn[3] = {0.36f, 0.42f, 0.62f};
-            const float sk[3] = {0.42f, 0.50f, 0.60f}, sn[3] = {0.27f, 0.32f, 0.50f};
-            for (int i = 0; i < 3; i++) {
-                lt.dif[i] = dn[i] + (dd[i] - dn[i]) * day;
-                lt.skyAmb[i] = sn[i] + (sk[i] - sn[i]) * day;
-                lt.groundAmb[i] = lt.skyAmb[i] * 0.55f;
-            }
-            drawTris(procJames.build({pos.x, pos.y, pos.z}, yaw * RAD2DEG, lt));
-        }
+        // The authored James FBX is converted to GLB at build time and is mandatory at runtime.
+        james.draw(pos, yaw);
 
         // The Light: big, bright, additive, fades out in daylight. Visible from far away.
         const Vector3 lp{(float)world::SPOT_A.x, (float)world::terrainH(world::SPOT_A.x, world::SPOT_A.z) + 2.0f,

@@ -26,7 +26,7 @@ if(BLENDER_EXECUTABLE AND EXISTS "${CMAKE_SOURCE_DIR}/assets/models/james.fbx")
     VERBATIM)
   add_custom_target(james_model_asset DEPENDS "${JAMES_GLB}")
 else()
-  message(WARNING "Blender or assets/models/james.fbx was not found. The game will use its procedural James fallback.")
+  message(FATAL_ERROR "James FBX build is mandatory: install Blender and ensure assets/models/james.fbx exists. Refusing to build a game that silently uses the procedural character.")
 endif()
 
 add_executable(thelight src/main.cpp)
