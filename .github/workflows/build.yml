@@ -73,17 +73,17 @@ jobs:
           if-no-files-found: error
 
   # Memory-safety check: Debug build with AddressSanitizer + UndefinedBehaviorSanitizer.
-  # This job intentionally tests the procedural fallback without requiring Blender.
+  # Blender is installed here too because the authored James FBX is mandatory.
   sanitizers:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install dependencies
+      - name: Install dependencies and Blender
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            build-essential cmake ninja-build \
+            blender build-essential cmake ninja-build \
             libgl1-mesa-dev libx11-dev libxrandr-dev libxinerama-dev \
             libxcursor-dev libxi-dev libwayland-dev libxkbcommon-dev
 
