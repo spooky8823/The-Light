@@ -1,0 +1,31 @@
+# 1. Name of the workflow (displays in the Actions tab)
+name: Build The Light
+
+# 2. Triggers: When should this run?
+on:
+  push:
+    branches: [ "main" ]
+  pull_request:
+    branches: [ "main" ]
+
+# 3. Jobs: What tasks should execute?
+jobs:
+  build:
+    
+    runs-on: ubuntu-latest
+
+    # 4. Steps: Sequential commands or pre-built actions
+    steps:
+      # Checks out your repository code so the workflow can access it
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      # Runs a single terminal command
+      - name: Run a one-line script
+        run: echo "Hello, GitHub Actions!"
+
+      # Runs multiple terminal commands using the pipe (|) symbol
+      - name: Run multi-line script
+        run: |
+          echo "Checking directory contents..."
+          ls -la
