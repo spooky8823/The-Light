@@ -129,6 +129,19 @@ Color lerpColor(Color a, Color b, float t) {
                  (unsigned char)(a.b + (b.b - a.b) * t), 255};
 }
 
+// Submit pre-lit triangles (per-vertex colours baked by pj::Man) with culling off.
+void drawTris(const std::vector<pj::Tri>& tris) {
+    rlDisableBackfaceCulling();
+    rlBegin(RL_TRIANGLES);
+    for (const pj::Tri& t : tris)
+        for (const pj::Vtx& v : t.v) {
+            rlColor4ub(v.r, v.g, v.b, 255);
+            rlVertex3f(v.p.x, v.p.y, v.p.z);
+        }
+    rlEnd();
+    rlEnableBackfaceCulling();
+}
+
 }  // namespace
 
 int main() {
@@ -147,7 +160,7 @@ int main() {
         james.load(dir + "james.glb", dir + "animations.glb");
     }
     Character::Clip clip = Character::Clip::Idle;
-    ProcJames procJames;   // used when no james.glb is present
+    pj::Man procJames;   // used when no james.glb is present
     Vector3 pos{11, (float)world::terrainH(11, -5), -5};
     float vy = 0, yaw = 0, camYaw = 0, camPitch = 0.35f, camDist = 7.0f;
     float hour = 21.5f;                       // start at night so the Light is visible
@@ -176,7 +189,7 @@ int main() {
                    ? (IsKeyDown(KEY_LEFT_SHIFT) ? Character::Clip::Sprint : Character::Clip::Run)
                    : Character::Clip::Idle;
         james.update(dt, clip);
-        procJames.update(dt, (mv.x != 0 || mv.y != 0) ? speed : 0.0f);
+        procJames.update(dt, (mv.x != 0 || mv.y != 0) ? speed : 0.0f);   // procedural walk cycle
         const float ground = (float)world::terrainH(pos.x, pos.z);
         vy -= 22.0f * dt;
         pos.y += vy * dt;
@@ -213,7 +226,19 @@ int main() {
         if (james.loaded()) {
             james.draw(pos, yaw);
         } else {
-            procJames.draw(pos, yaw);
+            // Light from the sky model: warm sun by day, dim blue moon at night.
+            pj::Light lt;
+            const pj::V3 sunV{std::cos(sunA) * 0.9f, std::max(sunH, 0.0f) + 0.15f, 0.35f};
+            const pj::V3 moonV{-0.4f, 0.7f, 0.3f};
+            lt.dir = {moonV.x + (sunV.x - moonV.x) * day, moonV.y + (sunV.y - moonV.y) * day, moonV.z + (sunV.z - moonV.z) * day};
+            const float dd[3] = {1.0f, 0.95f, 0.85f}, dn[3] = {0.20f, 0.24f, 0.38f};
+            const float sk[3] = {0.42f, 0.50f, 0.60f}, sn[3] = {0.09f, 0.11f, 0.20f};
+            for (int i = 0; i < 3; i++) {
+                lt.dif[i] = dn[i] + (dd[i] - dn[i]) * day;
+                lt.skyAmb[i] = sn[i] + (sk[i] - sn[i]) * day;
+                lt.groundAmb[i] = lt.skyAmb[i] * 0.5f;
+            }
+            drawTris(procJames.build({pos.x, pos.y, pos.z}, yaw * RAD2DEG, lt));
         }
 
         // The Light: big, bright, additive, fades out in daylight. Visible from far away.
