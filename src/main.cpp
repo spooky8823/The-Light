@@ -207,7 +207,6 @@ int main() {
         BeginDrawing();
         ClearBackground(sky);
         BeginMode3D(cam);
-        rlSetClipPlanes(0.1, 4000.0);
         // terrain colours are baked for daylight; tint them down to a dim blue at night
         const Color tint{(unsigned char)(70 + 185 * day), (unsigned char)(85 + 170 * day), (unsigned char)(125 + 130 * day), 255};
         chunks.draw(tint);
