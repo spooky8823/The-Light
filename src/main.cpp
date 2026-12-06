@@ -32,8 +32,8 @@ public:
     Chunk(const Chunk&) = delete;
     Chunk& operator=(const Chunk&) = delete;
 
-    void draw() const {
-        DrawModel(model_, Vector3{cx_ * CHUNK_S, 0, cz_ * CHUNK_S}, 1.0f, WHITE);
+    void draw(Color tint) const {
+        DrawModel(model_, Vector3{cx_ * CHUNK_S, 0, cz_ * CHUNK_S}, 1.0f, tint);
     }
 
 private:
@@ -116,7 +116,7 @@ public:
             chunks_[key(want[i].second.first, want[i].second.second)] =
                 std::make_unique<Chunk>(want[i].second.first, want[i].second.second);
     }
-    void draw() const { for (const auto& [k, c] : chunks_) c->draw(); }
+    void draw(Color tint) const { for (const auto& [k, c] : chunks_) c->draw(tint); }
     size_t count() const { return chunks_.size(); }
 
 private:
@@ -221,7 +221,9 @@ int main() {
         ClearBackground(sky);
         BeginMode3D(cam);
         rlSetClipPlanes(0.1, 4000.0);
-        chunks.draw();
+        // terrain colours are baked for daylight; tint them down to a dim blue at night
+        const Color tint{(unsigned char)(70 + 185 * day), (unsigned char)(85 + 170 * day), (unsigned char)(125 + 130 * day), 255};
+        chunks.draw(tint);
         // placeholder James (swap for a glTF model + animations in M2)
         if (james.loaded()) {
             james.draw(pos, yaw);
@@ -231,12 +233,12 @@ int main() {
             const pj::V3 sunV{std::cos(sunA) * 0.9f, std::max(sunH, 0.0f) + 0.15f, 0.35f};
             const pj::V3 moonV{-0.4f, 0.7f, 0.3f};
             lt.dir = {moonV.x + (sunV.x - moonV.x) * day, moonV.y + (sunV.y - moonV.y) * day, moonV.z + (sunV.z - moonV.z) * day};
-            const float dd[3] = {1.0f, 0.95f, 0.85f}, dn[3] = {0.20f, 0.24f, 0.38f};
-            const float sk[3] = {0.42f, 0.50f, 0.60f}, sn[3] = {0.09f, 0.11f, 0.20f};
+            const float dd[3] = {1.0f, 0.95f, 0.85f}, dn[3] = {0.36f, 0.42f, 0.62f};
+            const float sk[3] = {0.42f, 0.50f, 0.60f}, sn[3] = {0.27f, 0.32f, 0.50f};
             for (int i = 0; i < 3; i++) {
                 lt.dif[i] = dn[i] + (dd[i] - dn[i]) * day;
                 lt.skyAmb[i] = sn[i] + (sk[i] - sn[i]) * day;
-                lt.groundAmb[i] = lt.skyAmb[i] * 0.5f;
+                lt.groundAmb[i] = lt.skyAmb[i] * 0.55f;
             }
             drawTris(procJames.build({pos.x, pos.y, pos.z}, yaw * RAD2DEG, lt));
         }
