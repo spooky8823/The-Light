@@ -11,6 +11,10 @@
 #include <unordered_map>
 #include <vector>
 
+#include <string>
+
+#include "character.hpp"
+#include "james_proc.hpp"
 #include "world.hpp"
 
 namespace {
@@ -137,6 +141,13 @@ int main() {
     UnloadImage(glowImg);
 
     ChunkManager chunks;
+    Character james;
+    {
+        const std::string dir = std::string(GetApplicationDirectory()) + "assets/models/";
+        james.load(dir + "james.glb", dir + "animations.glb");
+    }
+    Character::Clip clip = Character::Clip::Idle;
+    ProcJames procJames;   // used when no james.glb is present
     Vector3 pos{11, (float)world::terrainH(11, -5), -5};
     float vy = 0, yaw = 0, camYaw = 0, camPitch = 0.35f, camDist = 7.0f;
     float hour = 21.5f;                       // start at night so the Light is visible
@@ -161,6 +172,11 @@ int main() {
             pos.x += dir.x * speed * dt; pos.z += dir.z * speed * dt;
             yaw = std::atan2(dir.x, dir.z);
         }
+        clip = (mv.x != 0 || mv.y != 0)
+                   ? (IsKeyDown(KEY_LEFT_SHIFT) ? Character::Clip::Sprint : Character::Clip::Run)
+                   : Character::Clip::Idle;
+        james.update(dt, clip);
+        procJames.update(dt, (mv.x != 0 || mv.y != 0) ? speed : 0.0f);
         const float ground = (float)world::terrainH(pos.x, pos.z);
         vy -= 22.0f * dt;
         pos.y += vy * dt;
@@ -194,8 +210,11 @@ int main() {
         rlSetClipPlanes(0.1, 4000.0);
         chunks.draw();
         // placeholder James (swap for a glTF model + animations in M2)
-        DrawCapsule({pos.x, pos.y + 0.4f, pos.z}, {pos.x, pos.y + 1.4f, pos.z}, 0.35f, 8, 6, ORANGE);
-        DrawSphere({pos.x + std::sin(yaw) * 0.3f, pos.y + 1.45f, pos.z + std::cos(yaw) * 0.3f}, 0.12f, BROWN);
+        if (james.loaded()) {
+            james.draw(pos, yaw);
+        } else {
+            procJames.draw(pos, yaw);
+        }
 
         // The Light: big, bright, additive, fades out in daylight. Visible from far away.
         const Vector3 lp{(float)world::SPOT_A.x, (float)world::terrainH(world::SPOT_A.x, world::SPOT_A.z) + 2.0f,
