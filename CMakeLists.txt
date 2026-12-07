@@ -26,6 +26,16 @@ add_executable(thelight src/main.cpp)
 target_link_libraries(thelight PRIVATE raylib)
 # cgltf.h ships inside raylib's source tree; character.hpp uses it to read joint transforms
 target_include_directories(thelight PRIVATE ${raylib_SOURCE_DIR}/src/external)
+
+# Windows: no console window in Release builds (Debug keeps one for development).
+# The entry point stays main(), so no WinMain is needed. Logs go to thelight.log next to the exe.
+if(WIN32)
+  if(MSVC)
+    target_link_options(thelight PRIVATE $<$<NOT:$<CONFIG:Debug>>:/SUBSYSTEM:WINDOWS> $<$<NOT:$<CONFIG:Debug>>:/ENTRY:mainCRTStartup>)
+  else()
+    target_link_options(thelight PRIVATE $<$<NOT:$<CONFIG:Debug>>:-mwindows>)
+  endif()
+endif()
 if(MSVC)
   target_compile_options(thelight PRIVATE /W3)
 else()

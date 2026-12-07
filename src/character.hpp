@@ -7,7 +7,10 @@
 #include <algorithm>
 #include <cctype>
 #include <cmath>
+#include <cctype>
 #include <cstring>
+#include <string>
+#include <vector>
 #include <initializer_list>
 #include <string>
 
@@ -45,7 +48,8 @@ inline void unbakeArmatureFromMesh(Mesh& m) {
 // bones when the skeleton sits under a 0.01-scaled Armature node (59 of 69 bones here). The positions are
 // right, the rotations are not, so the skinned arms/jaw/fingers twist. Rebuild the bind pose ourselves from
 // the glTF node world transforms (same joint order as raylib's bones).
-inline bool rebuildBindPoseFromGltf(const char* path, Model& model, bool unitScale) {
+inline bool rebuildBindPoseFromGltf(const char* path, Model& model, bool unitScale,
+                                    std::vector<bool>* hideInFirstPerson = nullptr) {
     cgltf_options options{};
     cgltf_data* data = nullptr;
     if (cgltf_parse_file(&options, path, &data) != cgltf_result_success || data == nullptr) return false;
@@ -81,6 +85,26 @@ inline bool rebuildBindPoseFromGltf(const char* path, Model& model, bool unitSca
             t.scale = unitScale ? Vector3{1.0f, 1.0f, 1.0f} : Vector3{sx, sy, sz};
         }
     }
+    // Which primitives belong to the head (hair, eyes, brows, lashes, teeth, tongue, mouth)? They are hidden
+    // in first person so the camera never sees the inside of James' own face. Match by material name.
+    if (hideInFirstPerson != nullptr) {
+        hideInFirstPerson->assign((size_t)model.meshCount, false);
+        for (cgltf_size n = 0; n < data->nodes_count; ++n) {
+            const cgltf_node& node = data->nodes[n];
+            if (node.mesh == nullptr || node.skin == nullptr) continue;
+            if ((int)node.mesh->primitives_count != model.meshCount) continue;
+            for (cgltf_size i = 0; i < node.mesh->primitives_count; ++i) {
+                const cgltf_material* mat = node.mesh->primitives[i].material;
+                if (mat == nullptr || mat->name == nullptr) continue;
+                std::string name = mat->name;
+                for (char& ch : name) ch = (char)std::tolower((unsigned char)ch);
+                for (const char* word : {"hair", "eye", "brow", "lash", "teeth", "tongue", "mouth"})
+                    if (name.find(word) != std::string::npos) (*hideInFirstPerson)[i] = true;
+            }
+            break;
+        }
+    }
+
     cgltf_free(data);
     return ok;
 }
@@ -129,7 +153,7 @@ public:
         }
 
         if (model_.bindPose != nullptr && model_.boneCount > 0) {
-            if (!rebuildBindPoseFromGltf(modelPath.c_str(), model_, armatureBaked))
+            if (!rebuildBindPoseFromGltf(modelPath.c_str(), model_, armatureBaked, &hideInFirstPerson_))
                 TraceLog(LOG_WARNING, "JAMES: could not rebuild the bind pose from the glTF; skinning may look twisted");
         }
 
@@ -145,6 +169,23 @@ public:
         // (The bind-pose box is T-pose wide and hands-forward, so centring on it would shift him sideways.)
         center_ = {0.0f, 0.0f, 0.0f};
         footOffset_ = -bounds.min.y * scale_;
+
+        // Eye position (average of the two eye bones, bind pose, model metres) for the first-person camera.
+        eyeBind_ = {0.0f, 0.93f * height, 0.08f};
+        {
+            Vector3 sum{0, 0, 0};
+            int found = 0;
+            for (int b = 0; b < model_.boneCount && model_.bindPose != nullptr; ++b) {
+                const std::string name = model_.bones[b].name;
+                if (name == "LeftEye" || name == "RightEye") {
+                    sum = Vector3Add(sum, model_.bindPose[b].translation);
+                    eyeBones_[found < 2 ? found : 1] = b;
+                    ++found;
+                }
+            }
+            if (found > 0) eyeBind_ = Vector3Scale(sum, 1.0f / (float)found);
+            if (found < 2) eyeBones_[0] = eyeBones_[1] = -1;
+        }
 
         const std::string& animationSource =
             FileExists(animationPath.c_str()) ? animationPath : modelPath;
@@ -191,6 +232,19 @@ public:
 
     bool loaded() const { return loaded_; }
 
+    // Eye position relative to his feet, in game metres (x is ~0; z is forward when facing +Z).
+    // Follows the animated eye bones, so the camera moves with his head (bob, lean while running).
+    Vector3 eyeLocal() const {
+        Vector3 e = eyeBind_;
+        if (eyeBones_[0] >= 0 && eyeBones_[1] >= 0 && currentAnimation_ >= 0 && anims_ != nullptr &&
+            currentFrame_ >= 0 && currentFrame_ < anims_[currentAnimation_].frameCount &&
+            anims_[currentAnimation_].boneCount == model_.boneCount) {
+            const Transform* pose = anims_[currentAnimation_].framePoses[currentFrame_];
+            e = Vector3Scale(Vector3Add(pose[eyeBones_[0]].translation, pose[eyeBones_[1]].translation), 0.5f);
+        }
+        return {e.x * scale_, e.y * scale_ + footOffset_, e.z * scale_};
+    }
+
     // Free GPU resources explicitly. Must be called BEFORE CloseWindow() (the GL context is gone after it).
     void release() { unload(); }
 
@@ -212,10 +266,12 @@ public:
         const int frameCount = std::max(1, anims_[currentAnimation_].frameCount);
         const int frame = (int)(animationTime_ * (1000.0f / 17.0f))   /* raylib samples glTF at 17 ms per frame */ % frameCount;
         UpdateModelAnimation(model_, anims_[currentAnimation_], frame);
+        currentFrame_ = frame;
     }
 
     // tint multiplies the model's textures: use it to match the day/night colour of the world.
-    void draw(Vector3 position, float yawRadians, Color tint = WHITE) const {
+    // firstPerson hides the head parts (hair, eyes, teeth...) so you can see your own body and hands.
+    void draw(Vector3 position, float yawRadians, Color tint = WHITE, bool firstPerson = false) const {
         if (!loaded_) return;
 
         // Rotate the horizontal center offset with James, keeping him over the
@@ -229,8 +285,23 @@ public:
             position.y + footOffset_,
             position.z - offsetZ
         };
-        DrawModelEx(model_, modelOrigin, {0, 1, 0}, yawRadians * RAD2DEG,
-                    {scale_, scale_, scale_}, tint);
+        // Same transform math as DrawModelEx, but per mesh so head parts can be skipped in first person.
+        const Matrix matScale = MatrixScale(scale_, scale_, scale_);
+        const Matrix matRotation = MatrixRotate({0, 1, 0}, yawRadians);
+        const Matrix matTranslation = MatrixTranslate(modelOrigin.x, modelOrigin.y, modelOrigin.z);
+        const Matrix transform = MatrixMultiply(model_.transform, MatrixMultiply(MatrixMultiply(matScale, matRotation), matTranslation));
+        for (int i = 0; i < model_.meshCount; ++i) {
+            if (firstPerson && i < (int)hideInFirstPerson_.size() && hideInFirstPerson_[i]) continue;
+            Material& material = model_.materials[model_.meshMaterial[i]];
+            const Color original = material.maps[MATERIAL_MAP_DIFFUSE].color;
+            material.maps[MATERIAL_MAP_DIFFUSE].color = Color{
+                (unsigned char)(((int)original.r * (int)tint.r) / 255),
+                (unsigned char)(((int)original.g * (int)tint.g) / 255),
+                (unsigned char)(((int)original.b * (int)tint.b) / 255),
+                (unsigned char)(((int)original.a * (int)tint.a) / 255)};
+            DrawMesh(model_.meshes[i], material, transform);
+            material.maps[MATERIAL_MAP_DIFFUSE].color = original;
+        }
     }
 
 private:
@@ -285,5 +356,9 @@ private:
     float scale_ = 1.0f;
     float footOffset_ = 0.0f;
     Vector3 center_{};
+    Vector3 eyeBind_{0.0f, 1.67f, 0.08f};
+    int eyeBones_[2] = {-1, -1};
+    int currentFrame_ = -1;
+    std::vector<bool> hideInFirstPerson_;
     bool loaded_ = false;
 };
