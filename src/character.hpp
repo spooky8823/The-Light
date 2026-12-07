@@ -2,6 +2,7 @@
 #pragma once
 #include <raylib.h>
 #include <raymath.h>
+#include "cgltf.h"          // bundled with raylib (src/external); implementation is already inside libraylib
 
 #include <algorithm>
 #include <cctype>
@@ -38,6 +39,50 @@ inline void unbakeArmatureFromMesh(Mesh& m) {
     if (m.animNormals && m.normals) std::memcpy(m.animNormals, m.normals, bytes);
     UpdateMeshBuffer(m, 0, m.vertices, (int)bytes, 0);                  // positions
     if (m.normals) UpdateMeshBuffer(m, 2, m.normals, (int)bytes, 0);    // normals
+}
+
+// raylib 5.5 builds model.bindPose with MatrixDecompose(), which returns an IDENTITY rotation for most
+// bones when the skeleton sits under a 0.01-scaled Armature node (59 of 69 bones here). The positions are
+// right, the rotations are not, so the skinned arms/jaw/fingers twist. Rebuild the bind pose ourselves from
+// the glTF node world transforms (same joint order as raylib's bones).
+inline bool rebuildBindPoseFromGltf(const char* path, Model& model, bool unitScale) {
+    cgltf_options options{};
+    cgltf_data* data = nullptr;
+    if (cgltf_parse_file(&options, path, &data) != cgltf_result_success || data == nullptr) return false;
+    bool ok = data->skins_count > 0 && (int)data->skins[0].joints_count == model.boneCount && model.bindPose != nullptr;
+    if (ok) {
+        for (int i = 0; i < model.boneCount; ++i) {
+            float m[16];
+            cgltf_node_transform_world(data->skins[0].joints[i], m);     // column-major
+            const float sx = std::sqrt(m[0]*m[0] + m[1]*m[1] + m[2]*m[2]);
+            const float sy = std::sqrt(m[4]*m[4] + m[5]*m[5] + m[6]*m[6]);
+            const float sz = std::sqrt(m[8]*m[8] + m[9]*m[9] + m[10]*m[10]);
+            if (sx < 1e-9f || sy < 1e-9f || sz < 1e-9f) continue;
+            float r[3][3];                                                // r[row][col]
+            for (int row = 0; row < 3; ++row) { r[row][0] = m[row] / sx; r[row][1] = m[4 + row] / sy; r[row][2] = m[8 + row] / sz; }
+            Quaternion q;
+            const float tr = r[0][0] + r[1][1] + r[2][2];
+            if (tr > 0.0f) {
+                const float k = std::sqrt(tr + 1.0f) * 2.0f;
+                q = {(r[2][1] - r[1][2]) / k, (r[0][2] - r[2][0]) / k, (r[1][0] - r[0][1]) / k, 0.25f * k};
+            } else if (r[0][0] > r[1][1] && r[0][0] > r[2][2]) {
+                const float k = std::sqrt(1.0f + r[0][0] - r[1][1] - r[2][2]) * 2.0f;
+                q = {0.25f * k, (r[0][1] + r[1][0]) / k, (r[0][2] + r[2][0]) / k, (r[2][1] - r[1][2]) / k};
+            } else if (r[1][1] > r[2][2]) {
+                const float k = std::sqrt(1.0f + r[1][1] - r[0][0] - r[2][2]) * 2.0f;
+                q = {(r[0][1] + r[1][0]) / k, 0.25f * k, (r[1][2] + r[2][1]) / k, (r[0][2] - r[2][0]) / k};
+            } else {
+                const float k = std::sqrt(1.0f + r[2][2] - r[0][0] - r[1][1]) * 2.0f;
+                q = {(r[0][2] + r[2][0]) / k, (r[1][2] + r[2][1]) / k, 0.25f * k, (r[1][0] - r[0][1]) / k};
+            }
+            Transform& t = model.bindPose[i];
+            t.translation = {m[12], m[13], m[14]};
+            t.rotation = QuaternionNormalize(q);
+            t.scale = unitScale ? Vector3{1.0f, 1.0f, 1.0f} : Vector3{sx, sy, sz};
+        }
+    }
+    cgltf_free(data);
+    return ok;
 }
 
 class Character {
@@ -81,6 +126,11 @@ public:
                 bounds = GetModelBoundingBox(model_);
                 armatureBaked = true;
             }
+        }
+
+        if (model_.bindPose != nullptr && model_.boneCount > 0) {
+            if (!rebuildBindPoseFromGltf(modelPath.c_str(), model_, armatureBaked))
+                TraceLog(LOG_WARNING, "JAMES: could not rebuild the bind pose from the glTF; skinning may look twisted");
         }
 
         const float height = bounds.max.y - bounds.min.y;
@@ -160,7 +210,7 @@ public:
         animationTime_ += dt * (sharedSprint ? 1.45f : 1.0f);
 
         const int frameCount = std::max(1, anims_[currentAnimation_].frameCount);
-        const int frame = (int)(animationTime_ * 60.0f) % frameCount;
+        const int frame = (int)(animationTime_ * (1000.0f / 17.0f))   /* raylib samples glTF at 17 ms per frame */ % frameCount;
         UpdateModelAnimation(model_, anims_[currentAnimation_], frame);
     }
 

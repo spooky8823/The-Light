@@ -24,6 +24,8 @@ endif()
 
 add_executable(thelight src/main.cpp)
 target_link_libraries(thelight PRIVATE raylib)
+# cgltf.h ships inside raylib's source tree; character.hpp uses it to read joint transforms
+target_include_directories(thelight PRIVATE ${raylib_SOURCE_DIR}/src/external)
 if(MSVC)
   target_compile_options(thelight PRIVATE /W3)
 else()
