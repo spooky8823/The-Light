@@ -1,5 +1,5 @@
 // THE LIGHT -- C++20 + raylib 5.5
-// Infinite chunked terrain, imported James GLB, third-person camera, day/night cycle.
+// Infinite chunked terrain, imported James GLB, third-person camera, day/night cycle, drivable truck.
 #include <raylib.h>
 #include <raymath.h>
 #include <rlgl.h>
@@ -16,6 +16,7 @@
 #include <vector>
 
 #include "character.hpp"
+#include "truck.hpp"
 #include "world.hpp"
 
 namespace {
@@ -23,6 +24,8 @@ constexpr int CHUNK_N = 33;
 constexpr float CHUNK_S = 128.0f;
 constexpr int VIEW_R = 6;
 constexpr int BUILDS_PER_FRAME = 2;
+// The truck rests on world::meshH(), which must interpolate between the same vertices the chunks draw.
+static_assert(CHUNK_S / (CHUNK_N - 1) == world::GRID_STEP, "world::GRID_STEP must match the terrain mesh spacing");
 
 class Chunk {
 public:
@@ -168,6 +171,24 @@ Color lerpColor(Color a, Color b, float t) {
     };
 }
 
+float wrapAngle(float a) {
+    while (a > PI) a -= 2.0f * PI;
+    while (a < -PI) a += 2.0f * PI;
+    return a;
+}
+float lerpAngle(float a, float b, float t) { return a + wrapAngle(b - a) * t; }
+float ease(float t) {
+    t = std::clamp(t, 0.0f, 1.0f);
+    return t * t * (3.0f - 2.0f * t);
+}
+
+// Where James' feet are while he climbs in or out: outside the door (s = 0) -> doorway -> seat (s = 1), in the truck's frame.
+Vector3 ridePath(float s, Vector3 from, Vector3 sill, Vector3 seat) {
+    constexpr float split = 0.45f;
+    if (s < split) return Vector3Lerp(from, sill, ease(s / split));
+    return Vector3Lerp(sill, seat, ease((s - split) / (1.0f - split)));
+}
+
 // ---- logging -------------------------------------------------------------------------------------
 // The Windows build has no console window, so everything raylib and the game log is also written to
 // thelight.log next to the executable. (Per-mesh "VAO/VBO uploaded" spam is skipped.)
@@ -267,6 +288,13 @@ int main() {
         return 1;
     }
 
+    // The truck is optional: if it fails to load the game carries on without it.
+    Truck truck;
+    const std::string truckPath = std::string(GetApplicationDirectory()) + "assets/models/james_truck.glb";
+    const bool haveTruck = truck.load(truckPath);
+    if (haveTruck) truck.place(12.0f, -12.0f, -PI / 2.0f);   // parked near James' start, driver's door facing him
+    else TraceLog(LOG_WARNING, "TRUCK: could not load %s; continuing without the truck", truckPath.c_str());
+
     Character::Clip clip = Character::Clip::Idle;
     Vector3 pos{11, (float)world::terrainH(11, -5), -5};
     float vy = 0.0f;
@@ -282,6 +310,21 @@ int main() {
     bool quit = false;
     int menuSelected = 0;
     int skipMouseFrames = 0;
+
+    // Getting in and out of the truck. While not OnFoot, James is positioned in the truck's own frame.
+    enum class Ride { OnFoot, Entering, Driving, Exiting };
+    constexpr float RIDE_SECONDS = 1.5f;
+    Ride ride = Ride::OnFoot;
+    float rideT = 0.0f;                 // 0 = standing outside the door, 1 = seated; Entering runs up, Exiting runs down
+    Vector3 rideFrom{};                 // where he was when he pressed E (truck-local)
+    float rideFromYaw = 0.0f;
+    Vector3 jLocal{};                   // James' feet in truck-local metres while attached
+    float jYaw = 0.0f;                  // ...and his heading relative to the truck
+    float doorCloseTimer = 0.0f;
+    float lastTruckYaw = truck.yaw();
+    float camDrive = 0.0f;              // 0 = camera follows James, 1 = follows the truck
+    float camDistDrive = 9.0f;
+    float mouseIdle = 0.0f;
 
     auto setPaused = [&](bool value) {
         paused = value;
@@ -305,43 +348,155 @@ int main() {
             Vector2 md = GetMouseDelta();
             if (skipMouseFrames > 0) { md = {0.0f, 0.0f}; --skipMouseFrames; }
             camYaw -= md.x * 0.003f;
-            if (IsKeyPressed(KEY_V)) firstPerson = !firstPerson;
+            mouseIdle = (md.x != 0.0f || md.y != 0.0f) ? 0.0f : mouseIdle + dt;
+            if (IsKeyPressed(KEY_V)) {
+                firstPerson = !firstPerson;
+                if (ride != Ride::OnFoot) {           // in the truck: look straight ahead (camYaw = heading + PI, see below)
+                    camYaw = truck.yaw() + PI;
+                    fpPitch = 0.0f;
+                }
+            }
             if (firstPerson) {
                 fpPitch = std::clamp(fpPitch + md.y * 0.003f, -1.45f, 1.45f);
             } else {
                 camPitch = std::clamp(camPitch + md.y * 0.003f, -0.2f, 1.25f);
-                camDist = std::clamp(camDist - GetMouseWheelMove() * 0.6f, 2.5f, 16.0f);
+                if (ride != Ride::OnFoot) camDistDrive = std::clamp(camDistDrive - GetMouseWheelMove() * 0.8f, 4.0f, 24.0f);
+                else camDist = std::clamp(camDist - GetMouseWheelMove() * 0.6f, 2.5f, 16.0f);
             }
             if (IsKeyPressed(KEY_T)) fast = !fast;
 
-            Vector2 mv{
-                (float)(IsKeyDown(KEY_D) - IsKeyDown(KEY_A)),
-                (float)(IsKeyDown(KEY_W) - IsKeyDown(KEY_S))
-            };
-            const float speed = IsKeyDown(KEY_LEFT_SHIFT) ? 9.0f : 5.0f;
-            if (mv.x != 0.0f || mv.y != 0.0f) {
-                mv = Vector2Normalize(mv);
-                const float fx = -std::sin(camYaw), fz = -std::cos(camYaw);
-                const float rx = std::cos(camYaw), rz = -std::sin(camYaw);
-                const Vector3 dir{fx * mv.y - rx * mv.x, 0.0f, fz * mv.y - rz * mv.x};
-                pos.x += dir.x * speed * dt;
-                pos.z += dir.z * speed * dt;
-                yaw = std::atan2(dir.x, dir.z);
+            if (ride == Ride::OnFoot) {
+                Vector2 mv{
+                    (float)(IsKeyDown(KEY_D) - IsKeyDown(KEY_A)),
+                    (float)(IsKeyDown(KEY_W) - IsKeyDown(KEY_S))
+                };
+                const float speed = IsKeyDown(KEY_LEFT_SHIFT) ? 9.0f : 5.0f;
+                if (mv.x != 0.0f || mv.y != 0.0f) {
+                    mv = Vector2Normalize(mv);
+                    const float fx = -std::sin(camYaw), fz = -std::cos(camYaw);
+                    const float rx = std::cos(camYaw), rz = -std::sin(camYaw);
+                    const Vector3 dir{fx * mv.y - rx * mv.x, 0.0f, fz * mv.y - rz * mv.x};
+                    pos.x += dir.x * speed * dt;
+                    pos.z += dir.z * speed * dt;
+                    yaw = std::atan2(dir.x, dir.z);
+                }
+                if (haveTruck) truck.pushOut(pos.x, pos.z, 0.35f);      // can't walk through the truck
+                if (firstPerson) yaw = camYaw + PI;     // in first person the body always faces where you look
+
+                clip = (mv.x != 0.0f || mv.y != 0.0f)
+                    ? (IsKeyDown(KEY_LEFT_SHIFT) ? Character::Clip::Sprint : Character::Clip::Run)
+                    : Character::Clip::Idle;
+                james.update(dt, clip);
+
+                const float ground = (float)world::terrainH(pos.x, pos.z);
+                vy -= 22.0f * dt;
+                pos.y += vy * dt;
+                if (pos.y <= ground) {
+                    pos.y = ground;
+                    vy = 0.0f;
+                    if (IsKeyPressed(KEY_SPACE)) vy = 7.5f;
+                }
+
+                // E beside the driver's door: open it and climb in.
+                if (haveTruck && IsKeyPressed(KEY_E) && std::fabs(truck.speed()) < 0.5f && truck.nearDriverDoor(pos, 2.0f)) {
+                    ride = Ride::Entering;
+                    rideT = 0.0f;
+                    rideFrom = truck.worldToLocal(pos);
+                    rideFromYaw = wrapAngle(yaw - truck.yaw());
+                    vy = 0.0f;
+                    truck.setDriverDoorOpen(true);
+                    doorCloseTimer = 0.0f;
+                    TraceLog(LOG_INFO, "GAME: getting into the truck");
+                }
             }
-            if (firstPerson) yaw = camYaw + PI;     // in first person the body always faces where you look
 
-            clip = (mv.x != 0.0f || mv.y != 0.0f)
-                ? (IsKeyDown(KEY_LEFT_SHIFT) ? Character::Clip::Sprint : Character::Clip::Run)
-                : Character::Clip::Idle;
-            james.update(dt, clip);
+            if (haveTruck) {
+                // The truck is always simulated: parked with the handbrake on unless James is actually driving it.
+                Truck::Controls ctl{0.0f, 0.0f, true};
+                if (ride == Ride::Driving) {
+                    ctl.throttle = (float)(IsKeyDown(KEY_W) || IsKeyDown(KEY_UP)) - (float)(IsKeyDown(KEY_S) || IsKeyDown(KEY_DOWN));
+                    ctl.steer = (float)(IsKeyDown(KEY_A) || IsKeyDown(KEY_LEFT)) - (float)(IsKeyDown(KEY_D) || IsKeyDown(KEY_RIGHT));
+                    ctl.handbrake = IsKeyDown(KEY_SPACE);
+                }
+                truck.update(dt, ctl);
+                const float turned = wrapAngle(truck.yaw() - lastTruckYaw);
+                lastTruckYaw = truck.yaw();
 
-            const float ground = (float)world::terrainH(pos.x, pos.z);
-            vy -= 22.0f * dt;
-            pos.y += vy * dt;
-            if (pos.y <= ground) {
-                pos.y = ground;
-                vy = 0.0f;
-                if (IsKeyPressed(KEY_SPACE)) vy = 7.5f;
+                if (ride != Ride::OnFoot) {
+                    // The camera looks along the truck's heading when camYaw = heading + PI (it looks along
+                    // (-sin camYaw, -cos camYaw), and sits behind James/the truck in third person).
+                    // It is carried round with the truck (keeping whatever angle the player gave it)...
+                    if (ride == Ride::Driving) {
+                        camYaw += turned;
+                        // ...and drifts back behind it when the mouse has been still for a while.
+                        if (!firstPerson && mouseIdle > 1.5f && truck.speed() > 2.0f)
+                            camYaw += wrapAngle(truck.yaw() + PI - camYaw) * std::min(1.0f, dt * 1.5f);
+                    } else if (ride == Ride::Entering) {
+                        camYaw += wrapAngle(truck.yaw() + PI - camYaw) * std::min(1.0f, dt * 2.5f);
+                    }
+
+                    const Truck::DriverRig dr = truck.driverRig();
+                    const Character::SeatRig rig{dr.hip, dr.footL, dr.footR, dr.handL, dr.handR};
+                    const Vector3 seatO = james.seatedOrigin(rig);
+                    const Vector3 stand = truck.doorStand();
+                    const Vector3 sill = truck.doorSill();
+                    const float side = truck.driverSide();
+
+                    if (ride == Ride::Driving && IsKeyPressed(KEY_E) && std::fabs(truck.speed()) < 2.0f) {
+                        ride = Ride::Exiting;
+                        truck.setDriverDoorOpen(true);
+                        TraceLog(LOG_INFO, "GAME: getting out of the truck");
+                    }
+                    if (ride == Ride::Entering) {
+                        rideT += dt / RIDE_SECONDS;
+                        if (rideT >= 1.0f) {
+                            rideT = 1.0f;
+                            ride = Ride::Driving;
+                            truck.setDriverDoorOpen(false);     // pull the door shut behind him
+                        }
+                    } else if (ride == Ride::Exiting) {
+                        rideT -= dt / RIDE_SECONDS;
+                    }
+
+                    if (ride == Ride::Exiting && rideT <= 0.0f) {
+                        // Back on his feet beside the door, facing away from the truck.
+                        ride = Ride::OnFoot;
+                        const Vector3 out = truck.localToWorld(stand);
+                        pos.x = out.x;
+                        pos.z = out.z;
+                        pos.y = (float)world::terrainH(pos.x, pos.z);
+                        yaw = wrapAngle(truck.yaw() + side * PI / 2.0f);
+                        vy = 0.0f;
+                        doorCloseTimer = 1.5f;
+                        james.update(0.0f, Character::Clip::Idle);
+                    } else {
+                        const float yawIn = -side * PI / 2.0f;      // facing into the cab
+                        const float yawOut = side * PI / 2.0f;      // facing away from it
+                        float blend = 1.0f;
+                        if (ride == Ride::Driving) {
+                            jLocal = seatO;
+                            jYaw = 0.0f;
+                        } else {
+                            jLocal = ridePath(rideT, ride == Ride::Entering ? rideFrom : stand, sill, seatO);
+                            if (ride == Ride::Entering) {
+                                jYaw = lerpAngle(rideFromYaw, yawIn, ease(rideT / 0.25f));
+                                jYaw = lerpAngle(jYaw, 0.0f, ease((rideT - 0.55f) / 0.35f));
+                            } else {
+                                jYaw = lerpAngle(0.0f, yawOut, ease((1.0f - rideT) / 0.35f));
+                            }
+                            blend = ease((rideT - 0.4f) / 0.6f);
+                        }
+                        james.updateAttached(dt, ride == Ride::Driving ? Character::Clip::Idle : Character::Clip::Walk, blend, rig);
+                        pos = truck.localToWorld(jLocal);      // keeps the terrain streaming around the truck
+                        vy = 0.0f;
+                    }
+                }
+
+                // Shut the door a moment after he has stepped away from it.
+                if (doorCloseTimer > 0.0f) {
+                    doorCloseTimer -= dt;
+                    if (doorCloseTimer <= 0.0f) truck.setDriverDoorOpen(false);
+                }
             }
 
             hour += dt * (fast ? 0.5f : 0.02f);
@@ -359,10 +514,16 @@ int main() {
         cam.projection = CAMERA_PERSPECTIVE;
         if (firstPerson) {
             // Eyes: slightly ahead of his face so his own chest and hands are in view when looking down.
-            const Vector3 eye = james.eyeLocal();
             const float fx = -std::sin(camYaw), fz = -std::cos(camYaw);
-            const float ahead = eye.z + 0.07f;
-            cam.position = {pos.x + fx * ahead, pos.y + eye.y, pos.z + fz * ahead};
+            if (ride != Ride::OnFoot) {
+                // Seated: the eyes ride with the truck (tilting and bouncing with it).
+                const Vector3 eye = truck.localToWorld(james.attachedEyeLocal(jLocal, jYaw));
+                cam.position = {eye.x + fx * 0.07f, eye.y, eye.z + fz * 0.07f};
+            } else {
+                const Vector3 eye = james.eyeLocal();
+                const float ahead = eye.z + 0.07f;
+                cam.position = {pos.x + fx * ahead, pos.y + eye.y, pos.z + fz * ahead};
+            }
             cam.target = {
                 cam.position.x + fx * std::cos(fpPitch),
                 cam.position.y - std::sin(fpPitch),
@@ -371,12 +532,18 @@ int main() {
             cam.fovy = 80;
         } else {
             // Third-person orbit camera aimed at James' torso.
-            const Vector3 target{pos.x, pos.y + 0.9f, pos.z};
+            // On foot the camera orbits James; in the truck it orbits the truck, further back. Entering or leaving
+            // glides between the two (camDrive) instead of cutting.
+            const float goal = (ride == Ride::Entering || ride == Ride::Driving) ? 1.0f : 0.0f;
+            if (!paused) camDrive += (goal - camDrive) * std::min(1.0f, GetFrameTime() * 3.0f);
+            Vector3 target{pos.x, pos.y + 0.9f, pos.z};
+            if (haveTruck && camDrive > 0.001f) target = Vector3Lerp(target, truck.centreWorld(1.3f), camDrive);
+            const float dist = Lerp(camDist, camDistDrive, camDrive);
             cam.target = target;
             cam.position = {
-                target.x + std::sin(camYaw) * std::cos(camPitch) * camDist,
-                target.y + std::sin(camPitch) * camDist,
-                target.z + std::cos(camYaw) * std::cos(camPitch) * camDist
+                target.x + std::sin(camYaw) * std::cos(camPitch) * dist,
+                target.y + std::sin(camPitch) * dist,
+                target.z + std::cos(camYaw) * std::cos(camPitch) * dist
             };
             cam.position.y = std::max(cam.position.y,
                 (float)world::terrainH(cam.position.x, cam.position.z) + 0.6f);
@@ -400,7 +567,9 @@ int main() {
             (unsigned char)(120 + 135 * day),
             (unsigned char)(160 + 95 * day), 255
         };
-        james.draw(pos, yaw, jamesTint, firstPerson);
+        if (haveTruck) truck.draw(jamesTint);      // unlit like James, so it gets the same night brightening
+        if (ride != Ride::OnFoot) james.drawAttached(truck.bodyMatrix(), jLocal, jYaw, jamesTint, firstPerson);
+        else james.draw(pos, yaw, jamesTint, firstPerson);
 
         const Vector3 lp{
             (float)world::SPOT_A.x,
@@ -424,11 +593,29 @@ int main() {
         DrawCircle(cx, cy, 4.0f, Fade(BLACK, 0.55f));
         DrawCircle(cx, cy, 2.5f, Fade(WHITE, 0.95f));
 
-        DrawText(TextFormat("%02d:%02d  FPS %d  chunks %zu  [WASD move, Shift run, Space jump, V view, Esc pause, F11 fullscreen, T time x25]",
-            (int)hour, (int)((hour - (int)hour) * 60), GetFPS(), chunks.count()),
+        DrawText(TextFormat("%02d:%02d  FPS %d  chunks %zu  [%s]",
+            (int)hour, (int)((hour - (int)hour) * 60), GetFPS(), chunks.count(),
+            ride == Ride::OnFoot ? "WASD move, Shift run, Space jump, E truck door, V view, Esc pause, F11 fullscreen, T time x25"
+                                 : "W/S gas+brake, A/D steer, Space handbrake, E get out, V view, Esc pause"),
             10, 10, 18, RAYWHITE);
         DrawText(TextFormat("Light bearing: %.0f m   (%s view)", Vector3Distance(pos, lp), firstPerson ? "first-person" : "third-person"),
             10, 34, 18, GOLD);
+
+        if (haveTruck && !paused) {
+            const char* prompt = nullptr;
+            if (ride == Ride::OnFoot && std::fabs(truck.speed()) < 0.5f && truck.nearDriverDoor(pos, 2.0f)) prompt = "[E]  Get in the truck";
+            else if (ride == Ride::Driving && std::fabs(truck.speed()) < 2.0f) prompt = "[E]  Get out";
+            if (prompt != nullptr) {
+                const int w = MeasureText(prompt, 24);
+                const int px = (GetScreenWidth() - w) / 2, py = GetScreenHeight() - 110;
+                DrawRectangle(px - 14, py - 8, w + 28, 40, Fade(BLACK, 0.55f));
+                DrawText(prompt, px, py, 24, RAYWHITE);
+            }
+            if (ride == Ride::Driving) {
+                const char* kmh = TextFormat("%d km/h", (int)std::lround(std::fabs(truck.speed()) * 3.6f));
+                DrawText(kmh, GetScreenWidth() - MeasureText(kmh, 34) - 24, GetScreenHeight() - 64, 34, RAYWHITE);
+            }
+        }
 
         if (paused) {
             switch (drawPauseMenu(menuSelected)) {
@@ -442,6 +629,7 @@ int main() {
     }
 
     james.release();      // free GPU resources while the GL context still exists
+    truck.release();
     chunks.clear();
     UnloadTexture(glow);
     CloseWindow();

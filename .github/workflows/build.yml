@@ -94,6 +94,13 @@ jobs:
                       double h = world::terrainH(x, z);
                       if (!std::isfinite(h) || h < -50 || h > 800) { std::printf("bad height %f at %d,%d\\n", h, x, z); return 1; }
                   }
+              // meshH() must reproduce terrainH() exactly at the terrain mesh's grid vertices (the truck rides on it).
+              for (int i = -200; i <= 200; i += 7)
+                  for (int j = -200; j <= 200; j += 7) {
+                      const double x = i * world::GRID_STEP, z = j * world::GRID_STEP;
+                      if (std::fabs(world::meshH(x, z) - world::terrainH(x, z)) > 1e-9) { std::puts("meshH disagrees with terrainH at a grid vertex"); return 1; }
+                      if (!std::isfinite(world::meshH(x + 1.3, z + 2.9))) { std::puts("meshH is not finite"); return 1; }
+                  }
               std::puts("world math ok");
               return 0;
           }

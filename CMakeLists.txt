@@ -22,9 +22,20 @@ if(JAMES_GLB_SIZE LESS 1024)
   message(FATAL_ERROR "James GLB is unexpectedly small (${JAMES_GLB_SIZE} bytes): ${JAMES_GLB}")
 endif()
 
+# The truck is a committed GLB too. The game still runs if it cannot be loaded, but a build that silently
+# ships without it would be a mistake, so fail the configure step instead.
+set(TRUCK_GLB "${CMAKE_SOURCE_DIR}/assets/models/james_truck.glb")
+if(NOT EXISTS "${TRUCK_GLB}")
+  message(FATAL_ERROR "Required truck model is missing: ${TRUCK_GLB}")
+endif()
+file(SIZE "${TRUCK_GLB}" TRUCK_GLB_SIZE)
+if(TRUCK_GLB_SIZE LESS 1024)
+  message(FATAL_ERROR "Truck GLB is unexpectedly small (${TRUCK_GLB_SIZE} bytes): ${TRUCK_GLB}")
+endif()
+
 add_executable(thelight src/main.cpp)
 target_link_libraries(thelight PRIVATE raylib)
-# cgltf.h ships inside raylib's source tree; character.hpp uses it to read joint transforms
+# cgltf.h ships inside raylib's source tree; character.hpp and truck.hpp use it to read joint / part transforms
 target_include_directories(thelight PRIVATE ${raylib_SOURCE_DIR}/src/external)
 
 # Windows: no console window in Release builds (Debug keeps one for development).
@@ -48,7 +59,7 @@ if(CMAKE_BUILD_TYPE STREQUAL "Debug" AND NOT MSVC)
   target_link_options(thelight PRIVATE -fsanitize=address,undefined)
 endif()
 
-# Package runtime assets beside the executable, including the committed James GLB.
+# Package runtime assets beside the executable, including the committed James and truck GLBs.
 add_custom_command(TARGET thelight POST_BUILD
   COMMAND ${CMAKE_COMMAND} -E copy_directory "${CMAKE_SOURCE_DIR}/assets" "$<TARGET_FILE_DIR:thelight>/assets"
   VERBATIM)
