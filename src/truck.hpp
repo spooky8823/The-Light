@@ -314,7 +314,8 @@ private:
         return nullptr;
     }
 
-    // Terrain under the four tyres at the truck's current position and heading, as drawn.
+    // Ground under the four tyres at the truck's current position and heading: the paving where there is a road,
+    // otherwise the terrain as drawn (see world::driveH).
     Ground sampleGround() const {
         const float c = std::cos(yaw_), s = std::sin(yaw_);
         float sum[4] = {0, 0, 0, 0};
@@ -322,7 +323,7 @@ private:
         float total = 0.0f;
         for (const Wheel& w : wheels_) {
             const Vector3 l = toLocal(w.center);
-            const float h = (float)world::meshH(pos_.x + l.x * c + l.z * s, pos_.z - l.x * s + l.z * c);
+            const float h = (float)world::driveH(pos_.x + l.x * c + l.z * s, pos_.z - l.x * s + l.z * c);
             sum[w.front ? 0 : 1] += h; ++cnt[w.front ? 0 : 1];
             sum[w.left ? 2 : 3] += h; ++cnt[w.left ? 2 : 3];
             total += h;

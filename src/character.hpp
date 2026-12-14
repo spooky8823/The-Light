@@ -574,4 +574,3 @@ private:
     std::vector<Transform> blendPose_, seatPose_;      // scratch poses for updateAttached()
     Vector3 eyeAttached_{0.0f, 1.67f, 0.08f};          // model-space eye position of the last attached pose
 };
-// CI verification marker: the Character header has one complete definition.

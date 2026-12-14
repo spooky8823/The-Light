@@ -101,6 +101,28 @@ jobs:
                       if (std::fabs(world::meshH(x, z) - world::terrainH(x, z)) > 1e-9) { std::puts("meshH disagrees with terrainH at a grid vertex"); return 1; }
                       if (!std::isfinite(world::meshH(x + 1.3, z + 2.9))) { std::puts("meshH is not finite"); return 1; }
                   }
+              // Roads: gentle grades, paving always above the drawn terrain, the branch meets the valley road, the
+              // spiral reaches the summit.
+              {
+                  const auto& rn = world::roadNet();
+                  for (const auto& road : rn.net.roads())
+                      for (std::size_t i = 0; i + 1 < road.p.size(); ++i) {
+                          const auto &a = road.p[i], &b = road.p[i + 1];
+                          if (std::fabs(b.y - a.y) > 0.12 * (b.s - a.s) + 1e-9) { std::puts("road is steeper than 12%"); return 1; }
+                          const double tx = b.x - a.x, tz = b.z - a.z, l = std::hypot(tx, tz);
+                          for (double off = -a.hw; off <= a.hw; off += 1.5) {
+                              const double x = a.x + tz / l * off, z = a.z - tx / l * off;
+                              double y;
+                              if (world::roadSurface(x, z, y) && y - world::meshH(x, z) < 0.05) { std::puts("terrain pokes through the paving"); return 1; }
+                          }
+                      }
+                  const auto& v = rn.net.roads()[(std::size_t)rn.valley].p;
+                  const auto& br = rn.net.roads()[(std::size_t)rn.branch].p;
+                  double nearest = 1e9;
+                  for (const auto& q : v) nearest = std::min(nearest, std::hypot(q.x - br[0].x, q.z - br[0].z) + std::fabs(q.y - br[0].y));
+                  if (nearest > 0.5) { std::puts("branch does not meet the valley road"); return 1; }
+                  if (rn.summitY < 350.0) { std::puts("spiral does not reach the summit"); return 1; }
+              }
               std::puts("world math ok");
               return 0;
           }

@@ -16,6 +16,7 @@
 #include <vector>
 
 #include "character.hpp"
+#include "roadmesh.hpp"
 #include "truck.hpp"
 #include "world.hpp"
 
@@ -29,14 +30,21 @@ static_assert(CHUNK_S / (CHUNK_N - 1) == world::GRID_STEP, "world::GRID_STEP mus
 
 class Chunk {
 public:
-    Chunk(int cx, int cz) : cx_(cx), cz_(cz) { build(); }
-    ~Chunk() { if (model_.meshCount > 0) UnloadModel(model_); }
+    Chunk(int cx, int cz) : cx_(cx), cz_(cz) {
+        build();
+        roadMesh_ = roadmesh::build(cx_, cz_, CHUNK_S);
+    }
+    ~Chunk() {
+        if (model_.meshCount > 0) UnloadModel(model_);
+        if (roadMesh_.vertexCount > 0) UnloadMesh(roadMesh_);
+    }
     Chunk(const Chunk&) = delete;
     Chunk& operator=(const Chunk&) = delete;
 
     void draw(Color tint) const {
         if (model_.meshCount > 0)
             DrawModel(model_, Vector3{cx_ * CHUNK_S, 0, cz_ * CHUNK_S}, 1.0f, tint);
+        roadmesh::renderer().draw(roadMesh_, cx_ * CHUNK_S, cz_ * CHUNK_S, tint);
     }
 
 private:
@@ -72,7 +80,8 @@ private:
                 const int k = j * CHUNK_N + i;
                 const double wx = ox + i * step;
                 const double wz = oz + j * step;
-                const float h = H(wx, wz);
+                const world::TerrainSample ts = world::terrainSample(wx, wz);
+                const float h = static_cast<float>(ts.h);
                 const float hx = H(wx + 2, wz) - H(wx - 2, wz);
                 const float hz = H(wx, wz + 2) - H(wx, wz - 2);
                 const Vector3 n = Vector3Normalize({-hx, 4.0f, -hz});
@@ -94,6 +103,11 @@ private:
                 r += (0.95f - r) * snow;
                 g += (0.96f - g) * snow;
                 b += (0.98f - b) * snow;
+                // Road bed and the cuttings / embankments around it: bare gravel, fading out with the road's influence.
+                const float gravel = (float)(ts.road * ts.road * ts.road);
+                r += (0.43f - r) * gravel;
+                g += (0.38f - g) * gravel;
+                b += (0.30f - b) * gravel;
                 const float lit = 0.45f + 0.55f * std::max(0.0f, Vector3DotProduct(n, sun));
                 m.colors[k * 4] = (unsigned char)(255 * std::min(1.0f, r * lit));
                 m.colors[k * 4 + 1] = (unsigned char)(255 * std::min(1.0f, g * lit));
@@ -119,6 +133,7 @@ private:
 
     int cx_, cz_;
     Model model_{};
+    Mesh roadMesh_{};       // the paving (empty for chunks without a road)
 };
 
 class ChunkManager {
@@ -264,6 +279,7 @@ int main() {
     Texture2D glow = LoadTextureFromImage(glowImg);
     UnloadImage(glowImg);
 
+    roadmesh::renderer().init();
     ChunkManager chunks;
     Character james;
     const std::string modelPath = std::string(GetApplicationDirectory()) + "assets/models/james.glb";
@@ -296,7 +312,7 @@ int main() {
     else TraceLog(LOG_WARNING, "TRUCK: could not load %s; continuing without the truck", truckPath.c_str());
 
     Character::Clip clip = Character::Clip::Idle;
-    Vector3 pos{11, (float)world::terrainH(11, -5), -5};
+    Vector3 pos{11, (float)world::walkH(11, -5), -5};
     float vy = 0.0f;
     float yaw = 0.0f;
     float camYaw = 0.0f;
@@ -388,7 +404,7 @@ int main() {
                     : Character::Clip::Idle;
                 james.update(dt, clip);
 
-                const float ground = (float)world::terrainH(pos.x, pos.z);
+                const float ground = (float)world::walkH(pos.x, pos.z);
                 vy -= 22.0f * dt;
                 pos.y += vy * dt;
                 if (pos.y <= ground) {
@@ -464,7 +480,7 @@ int main() {
                         const Vector3 out = truck.localToWorld(stand);
                         pos.x = out.x;
                         pos.z = out.z;
-                        pos.y = (float)world::terrainH(pos.x, pos.z);
+                        pos.y = (float)world::walkH(pos.x, pos.z);
                         yaw = wrapAngle(truck.yaw() + side * PI / 2.0f);
                         vy = 0.0f;
                         doorCloseTimer = 1.5f;
@@ -546,7 +562,7 @@ int main() {
                 target.z + std::cos(camYaw) * std::cos(camPitch) * dist
             };
             cam.position.y = std::max(cam.position.y,
-                (float)world::terrainH(cam.position.x, cam.position.z) + 0.6f);
+                (float)world::walkH(cam.position.x, cam.position.z) + 0.6f);
             cam.fovy = 60;
         }
 
@@ -631,6 +647,7 @@ int main() {
     james.release();      // free GPU resources while the GL context still exists
     truck.release();
     chunks.clear();
+    roadmesh::renderer().shutdown();
     UnloadTexture(glow);
     CloseWindow();
     if (g_logFile != nullptr) std::fclose(g_logFile);
