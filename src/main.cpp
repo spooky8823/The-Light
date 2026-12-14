@@ -18,6 +18,7 @@
 #include "character.hpp"
 #include "roadmesh.hpp"
 #include "truck.hpp"
+#include "vegetation.hpp"
 #include "world.hpp"
 
 namespace {
@@ -33,13 +34,17 @@ public:
     Chunk(int cx, int cz) : cx_(cx), cz_(cz) {
         build();
         roadMesh_ = roadmesh::build(cx_, cz_, CHUNK_S);
+        veg_ = veg::vegetation().buildChunk(cx_, cz_, CHUNK_S);
     }
     ~Chunk() {
+        veg::Vegetation::unload(veg_);
         if (model_.meshCount > 0) UnloadModel(model_);
         if (roadMesh_.vertexCount > 0) UnloadMesh(roadMesh_);
     }
     Chunk(const Chunk&) = delete;
     Chunk& operator=(const Chunk&) = delete;
+
+    void drawTrees() const { veg::vegetation().drawChunk(veg_, cx_ * CHUNK_S, cz_ * CHUNK_S, CHUNK_S); }
 
     void draw(Color tint) const {
         if (model_.meshCount > 0)
@@ -95,6 +100,10 @@ private:
 
                 const float slope = 1.0f - n.y;
                 float r = 0.18f, g = 0.34f, b = 0.12f;
+                const float dirt = (float)world::bare(wx, wz);
+                r += (0.32f - r) * dirt;
+                g += (0.23f - g) * dirt;
+                b += (0.12f - b) * dirt;
                 const float rock = std::clamp(slope * 3.0f + (h - 150) / 200.0f, 0.0f, 1.0f);
                 r += (0.40f - r) * rock;
                 g += (0.38f - g) * rock;
@@ -134,6 +143,7 @@ private:
     int cx_, cz_;
     Model model_{};
     Mesh roadMesh_{};       // the paving (empty for chunks without a road)
+    veg::ChunkVeg veg_;
 };
 
 class ChunkManager {
@@ -168,6 +178,7 @@ public:
     void draw(Color tint) const {
         for (const auto& entry : chunks_) entry.second->draw(tint);
     }
+    void drawTrees() const { for (const auto& entry : chunks_) entry.second->drawTrees(); }
     void clear() { chunks_.clear(); }
     size_t count() const { return chunks_.size(); }
 
@@ -279,7 +290,8 @@ int main() {
     Texture2D glow = LoadTextureFromImage(glowImg);
     UnloadImage(glowImg);
 
-    roadmesh::renderer().init();
+    roadmesh::renderer().init(std::string(GetApplicationDirectory()) + "assets/veg/");
+    veg::vegetation().load(std::string(GetApplicationDirectory()) + "assets/veg/");
     ChunkManager chunks;
     Character james;
     const std::string modelPath = std::string(GetApplicationDirectory()) + "assets/models/james.glb";
@@ -577,6 +589,10 @@ int main() {
             (unsigned char)(125 + 130 * day), 255
         };
         chunks.draw(tint);
+        veg::vegetation().begin(pos, cam, tint);
+        chunks.drawTrees();
+        veg::vegetation().drawGrass();
+        veg::vegetation().end();
         // James is drawn unlit, so tint him like the terrain (a little brighter at night so he stays readable).
         const Color jamesTint{
             (unsigned char)(105 + 150 * day),
@@ -648,6 +664,7 @@ int main() {
     truck.release();
     chunks.clear();
     roadmesh::renderer().shutdown();
+    veg::vegetation().shutdown();
     UnloadTexture(glow);
     CloseWindow();
     if (g_logFile != nullptr) std::fclose(g_logFile);

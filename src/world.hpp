@@ -71,6 +71,8 @@ inline double baseLow(double x, double z) {
     return 32 + fbm(x * .0028, z * .0028, 3) * 30 + mt;
 }
 inline double baseH(double x, double z) { return baseLow(x, z) + detail(x, z); }
+// Natural brown patches, 0 (grassy) .. 1 (bare earth). Used by both the terrain colour and the plant scatter.
+inline double bare(double x, double z) { return smooth(0.12, 0.34, fbm(x * .045 + 19, z * .045 - 7, 2)); }
 
 // ---- The mountain -----------------------------------------------------------------------------------------
 // The wild mountains are cliff-walled massifs (median slope 39 degrees) that no road could climb, so the world
