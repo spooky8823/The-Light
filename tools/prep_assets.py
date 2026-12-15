@@ -165,6 +165,35 @@ def gather(g, key):
 def child_of(root):
     return lambda chain: chain[chain.index(root) - 1]
 
+def picture(parts, w=256, h=512):
+    """Side view of a whole tree (orthographic, textured, z-buffered) for the far-away impostor."""
+    allp = np.concatenate([p[0].reshape(-1, 3) for _, p in parts])
+    half, top = np.abs(allp[:, [0, 2]]).max(), allp[:, 1].max()
+    colour = np.zeros((h, w, 4), np.uint8); depth = np.full((h, w), -1e30)
+    for tex, (pos, uv, nor) in parts:
+        t = np.array(Image.open(os.path.join(OUT, tex)).convert('RGBA'))
+        th, tw = t.shape[:2]
+        for tri, tuv, tn in zip(pos, uv, nor):
+            x = (tri[:, 0] / half * .48 + .5) * w; y = (1 - tri[:, 1] / top * .99) * (h - 1)
+            x0, x1 = max(int(x.min()), 0), min(int(x.max()) + 2, w)
+            y0, y1 = max(int(y.min()), 0), min(int(y.max()) + 2, h)
+            d = (y[1] - y[2]) * (x[0] - x[2]) + (x[2] - x[1]) * (y[0] - y[2])
+            if abs(d) < 1e-9 or x1 <= x0 or y1 <= y0: continue
+            gx, gy = np.meshgrid(np.arange(x0, x1) + .5, np.arange(y0, y1) + .5)
+            a = ((y[1] - y[2]) * (gx - x[2]) + (x[2] - x[1]) * (gy - y[2])) / d
+            b = ((y[2] - y[0]) * (gx - x[2]) + (x[0] - x[2]) * (gy - y[2])) / d
+            c = 1 - a - b
+            z = a * tri[0, 2] + b * tri[1, 2] + c * tri[2, 2]
+            u = a * tuv[0, 0] + b * tuv[1, 0] + c * tuv[2, 0]; v = a * tuv[0, 1] + b * tuv[1, 1] + c * tuv[2, 1]
+            s = t[(np.floor(v * th).astype(int)) % th, (np.floor(u * tw).astype(int)) % tw]
+            m = (a >= -1e-6) & (b >= -1e-6) & (c >= -1e-6) & (s[..., 3] > 90) & (z > depth[y0:y1, x0:x1])
+            lit = .6 + .4 * np.abs(tn @ SUN).mean()
+            depth[y0:y1, x0:x1][m] = z[m]
+            colour[y0:y1, x0:x1][m] = np.dstack([np.clip(s[..., :3] * lit, 0, 255), np.full(m.shape, 255)])[m]
+    return colour, float(half / .96 / top)           # quad half-width as a fraction of tree height
+
+pictures = []
+
 def trees(model, prefix, key, heights, materials):
     g = Glb(model)
     colours = {m: g.texture(m, f'{prefix}_{m}.png') for m in materials}
@@ -182,6 +211,14 @@ def trees(model, prefix, key, heights, materials):
             else:
                 low.append((tex, thin(part, .45, 1.4) if len(full) > 1 else thin(part, .6, 1.2)))
         write(f'{prefix}{i}_lo', low, h, radius, far)
+        sparse = []
+        for tex, part in full:                    # third step: very few, very big leaf cards
+            if len(full) > 1 and tex != f'{prefix}_{leaf_mat}.png':
+                sparse.append((tex, trunk(h * .65, h * .02, 3)))
+            else:
+                sparse.append((tex, thin(part, .16, 2.3) if len(full) > 1 else thin(part, .22, 1.9)))
+        write(f'{prefix}{i}_sp', sparse, h, radius, far)
+        pictures.append(picture(full))            # fourth step: a flat picture of the real tree
         print(prefix, i, 'tris', sum(len(p[0]) for _, p in full), '->', sum(len(p[0]) for _, p in low), 'h', h, 'r', round(radius, 1))
 
 def grass(model, name, height):
@@ -191,7 +228,7 @@ def grass(model, name, height):
     far = g.texture(mat, name + '.png', 512)
     full, radius = normalise([(name + '.png', part)], height)
     tris = len(full[0][1][0])
-    for suffix, target, grow, fat in (('hi', 300, 1.2, 2.6), ('lo', 64, 1.45, 4.0)):
+    for suffix, target, grow, fat in (('hi', 300, 1.2, 2.6), ('lo', 90, 1.4, 3.6), ('far', 24, 1.6, 5.5)):
         p = widen(thin(full[0][1], min(1.0, target / tris), grow), fat)
         p = (p[0], p[1], np.zeros_like(p[2]) + [0, 1, 0])      # light blades like the ground, not edge-on
         write(f'{name}_{suffix}', [(name + '.png', p)], height, radius, far)
@@ -216,6 +253,16 @@ trees('normal_street_tree', 'street', child_of('RootNode'), [8, 7.5], [0])
 grass('fresh_grass', 'grass_fresh', .5)
 grass('dried_top_layer_grass', 'grass_dried', .42)
 litter()
+
+# Impostor atlas: 4 x 2 tiles, in the same order as veg::Variant.
+atlas = np.zeros((1024, 1024, 4), np.uint8)
+for i, (tile, _) in enumerate(pictures):
+    solid = tile[..., 3] > 0
+    tile[~solid, :3] = tile[solid][:, :3].mean(axis=0)       # no dark halos in the mipmaps
+    atlas[(i // 4) * 512:(i // 4 + 1) * 512, (i % 4) * 256:(i % 4 + 1) * 256] = tile
+Image.fromarray(atlas).save(os.path.join(OUT, 'impostors.png'), optimize=True)
+open(os.path.join(OUT, 'impostors.txt'), 'w').write(' '.join(f'{a:.4f}' for _, a in pictures) + '\n')
+
 road = Glb('low_road')
 road.image(2, 'road_main.png', 512)
 road.image(0, 'road_worn.png', 512)
