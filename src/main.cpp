@@ -335,6 +335,7 @@ int main() {
     bool fast = false;
     bool firstPerson = false;
     bool paused = false;
+    float animTime = 0.0f;                          // drives wind and falling leaves; frozen while paused
     bool quit = false;
     int menuSelected = 0;
     int skipMouseFrames = 0;
@@ -589,7 +590,10 @@ int main() {
             (unsigned char)(125 + 130 * day), 255
         };
         chunks.draw(tint);
-        veg::vegetation().begin(pos, cam, tint);
+        if (!paused) animTime += GetFrameTime();
+        const Vector3 sunDir = Vector3Normalize({std::cos(sunA) * 0.9f, std::max(sunH, 0.0f) + 0.05f, 0.35f});
+        const float shadowAlpha = std::clamp(sunH * 4.0f, 0.0f, 1.0f) * 0.38f;     // no shadows at night
+        veg::vegetation().begin(pos, cam, tint, animTime, sunDir, shadowAlpha);
         chunks.drawTrees();
         veg::vegetation().drawGrass();
         veg::vegetation().end();

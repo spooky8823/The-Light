@@ -3,6 +3,8 @@
 //   trees: full model -> thinned -> very sparse leaf cards -> flat picture of the tree (merged per chunk)
 //   grass: full clump -> thinner clump -> a few broad blades -> nothing (the ground is already green)
 // Every model is drawn instanced: one draw call per mesh per frame, however many copies there are.
+// Trees and grass sway in the wind (vertex shader), trees cast projected shadows that follow the sun, and
+// leaves now and then drift down from nearby broadleaf trees. Leaf litter thins out with distance like the rest.
 #pragma once
 #include <raylib.h>
 #include <raymath.h>
@@ -20,21 +22,75 @@
 #include "world.hpp"
 
 namespace veg {
-inline constexpr float kTreeHi = 25.0f, kTreeMid = 50.0f, kTreeNear = 90.0f;
-inline constexpr float kGrassHi = 12.0f, kGrassMid = 24.0f, kGrassFar = 46.0f, kLitterFar = 28.0f;
+// Every detail step starts much further out than before, so nothing pops in right in front of the player.
+// kTreeHi is where the very first drop in detail happens (full model -> thinned), kTreeNear the last (model -> flat picture).
+inline constexpr float kTreeHi = 65.0f, kTreeMid = 110.0f, kTreeNear = 170.0f;
+inline constexpr float kGrassHi = 30.0f, kGrassMid = 50.0f, kGrassFar = 80.0f, kLitterFar = 80.0f;
+inline constexpr float kShadowDist = 70.0f, kLeafDist = 45.0f;
+inline constexpr int kMaxLeaves = 70;
 inline constexpr float kTreeCell = 7.5f, kGrassCell = 16.0f, kGrassStep = 1.15f;
 
 enum Variant { CONIFER0, CONIFER1, CONIFER2, OAK0, OAK1, OAK2, STREET0, STREET1, TREE_KINDS };
 
-struct Tree { Vector3 pos; Matrix xf, litterXf; int variant; float height, radius; bool litter; };
+struct Tree { Vector3 pos; Matrix xf, shadowXf, litterXf; int variant; float height, radius, litterRank; bool litter; };
 struct ChunkVeg { std::vector<Tree> trees; Mesh farMesh{}; };
 
+// Wind: sways things more the higher up the model a vertex is (squared, so trunks and roots stay put), with slow
+// gusts rolling across the land and a faster flutter on top. 'base' is the instance origin so each tree moves as one.
+inline const char* kWindGlsl = R"(
+uniform float uTime; uniform float uAmp; uniform float uInvH;
+vec3 windOffset(vec3 base, vec3 wp, float localY) {
+    float t = clamp(localY * uInvH, 0.0, 1.0); t *= t;
+    float gust = 0.65 + 0.35 * sin(uTime * 0.45 + base.x * 0.02 + base.z * 0.017);
+    float ph = uTime * 1.5 + base.x * 0.11 + base.z * 0.08;
+    float sway = (0.55 + 0.45 * sin(ph) + 0.25 * sin(ph * 2.3 + 1.7)) * gust;
+    float fl = sin(uTime * 6.5 + wp.x * 1.3 + wp.y * 2.1 + wp.z * 0.9) * 0.10;
+    return vec3(0.82 * sway + fl, fl * 0.5, 0.57 * sway - fl) * uAmp * t;
+}
+)";
 inline const char* kVs = R"(#version 330
 in vec3 vertexPosition; in vec2 vertexTexCoord; in vec4 vertexColor;
 in mat4 instanceTransform;
 uniform mat4 mvp;
 out vec2 uv; out vec4 col;
-void main() { uv = vertexTexCoord; col = vertexColor; gl_Position = mvp * instanceTransform * vec4(vertexPosition, 1.0); }
+void main() {
+    uv = vertexTexCoord; col = vertexColor;
+    vec4 wp = instanceTransform * vec4(vertexPosition, 1.0);
+    wp.xyz += windOffset(instanceTransform[3].xyz, wp.xyz, vertexPosition.y);
+    gl_Position = mvp * wp;
+}
+)";
+// Shadows: every vertex is slid along the sun's rays onto the ground plane under the tree. The plane's slope is
+// carried in the otherwise unused m3 / m7 of the instance matrix, so shadows follow hillsides.
+inline const char* kShadowVs = R"(#version 330
+in vec3 vertexPosition; in vec2 vertexTexCoord;
+in mat4 instanceTransform;
+uniform mat4 mvp; uniform vec3 uSunDir;
+out vec2 uv;
+void main() {
+    uv = vertexTexCoord;
+    mat4 M = instanceTransform;
+    vec2 g = vec2(M[0].w, M[1].w);
+    M[0].w = 0.0; M[1].w = 0.0; M[2].w = 0.0;
+    vec3 base = M[3].xyz;
+    vec4 w = M * vec4(vertexPosition, 1.0);
+    vec3 P = w.xyz + windOffset(base, w.xyz, vertexPosition.y);
+    float f = max(P.y - (base.y + g.x * (P.x - base.x) + g.y * (P.z - base.z)), 0.0);
+    vec3 L = normalize(uSunDir);
+    float denom = max(L.y - g.x * L.x - g.y * L.z, 0.2);
+    P -= L * min(f / denom, 60.0);
+    P.y += 0.22;
+    gl_Position = mvp * vec4(P, 1.0);
+}
+)";
+inline const char* kShadowFs = R"(#version 330
+in vec2 uv;
+uniform sampler2D texture0; uniform float uAlpha;
+out vec4 finalColor;
+void main() {
+    if (texture(texture0, uv).a < 0.35) discard;
+    finalColor = vec4(0.0, 0.02, 0.0, uAlpha);
+}
 )";
 inline const char* kFs = R"(#version 330
 in vec2 uv; in vec4 col;
@@ -71,8 +127,23 @@ class Vegetation {
 public:
     void load(const std::string& dir) {
         dir_ = dir;
-        shader_ = LoadShaderFromMemory(kVs, kFs);
+        auto withWind = [](const char* src) {
+            std::string out = src;
+            out.insert(out.find('\n') + 1, kWindGlsl);
+            return out;
+        };
+        shader_ = LoadShaderFromMemory(withWind(kVs).c_str(), kFs);
         shader_.locs[SHADER_LOC_MATRIX_MODEL] = GetShaderLocationAttrib(shader_, "instanceTransform");
+        shadowShader_ = LoadShaderFromMemory(withWind(kShadowVs).c_str(), kShadowFs);
+        shadowShader_.locs[SHADER_LOC_MATRIX_MODEL] = GetShaderLocationAttrib(shadowShader_, "instanceTransform");
+        for (int i = 0; i < 2; ++i) {
+            const Shader& sh = i ? shadowShader_ : shader_;
+            WindLocs& w = i ? shadowLocs_ : mainLocs_;
+            w.time = GetShaderLocation(sh, "uTime"); w.amp = GetShaderLocation(sh, "uAmp");
+            w.invH = GetShaderLocation(sh, "uInvH");
+        }
+        sunLoc_ = GetShaderLocation(shadowShader_, "uSunDir");
+        alphaLoc_ = GetShaderLocation(shadowShader_, "uAlpha");
         farMat_ = LoadMaterialDefault();
         farMat_.shader = LoadShaderFromMemory(kFarVs, kFarFs);
         focusLoc_ = GetShaderLocation(farMat_.shader, "focus");
@@ -106,6 +177,7 @@ public:
         }
         mats_.clear();
         UnloadShader(shader_);
+        UnloadShader(shadowShader_);
         UnloadMaterial(farMat_);
         cells_.clear();
         ready_ = false;
@@ -150,6 +222,10 @@ public:
                 tr.height = m.height * s;
                 tr.radius = m.radius * s;
                 tr.xf = place(tr.pos, yaw, s, {0, 1, 0});
+                tr.shadowXf = tr.xf;
+                tr.shadowXf.m3 = (float)(sx / 3.0);              // ground slope under the tree, read by the shadow shader
+                tr.shadowXf.m7 = (float)(sz / 3.0);
+                tr.litterRank = (float)world::hash2(gx + 61, gz - 29);
                 tr.litter = k >= OAK0 && world::hash2(gx + 2, gz + 6) < 0.7;      // oak leaves under broadleaf trees
                 if (tr.litter) {
                     const double lx = x + 0.7, lz = z + 0.5;
@@ -168,8 +244,18 @@ public:
         cv = ChunkVeg{};
     }
 
-    void begin(Vector3 focus, const Camera3D& cam, Color tint) {
+    // time: seconds of game time (stops when paused). sunDir points towards the sun; shadowAlpha 0 = no shadows (night).
+    void begin(Vector3 focus, const Camera3D& cam, Color tint, float time = 0.0f,
+               Vector3 sunDir = {0.4f, 0.8f, 0.3f}, float shadowAlpha = 0.0f) {
         focus_ = focus;
+        time_ = time;
+        sun_ = sunDir;
+        shadowA_ = shadowAlpha;
+        cand_.clear();
+        SetShaderValue(shader_, mainLocs_.time, &time_, SHADER_UNIFORM_FLOAT);
+        SetShaderValue(shadowShader_, shadowLocs_.time, &time_, SHADER_UNIFORM_FLOAT);
+        SetShaderValue(shadowShader_, sunLoc_, &sun_, SHADER_UNIFORM_VEC3);
+        SetShaderValue(shadowShader_, alphaLoc_, &shadowA_, SHADER_UNIFORM_FLOAT);
         eye_ = cam.position;
         fwd_ = Vector2Normalize({cam.target.x - cam.position.x, cam.target.z - cam.position.z});
         tint_ = tint;
@@ -179,9 +265,18 @@ public:
     }
     // Draws everything queued by drawChunk() and drawGrass().
     void end() {
-        for (auto& t : trees_) { flush(t.hi); flush(t.lo); flush(t.sparse); }
-        for (auto& g : grass_) { flush(g.hi); flush(g.lo); flush(g.sparse); }
-        flush(litter_);
+        updateLeaves();
+        if (shadowA_ > 0.01f) {                           // shadows first, without writing depth, so grass draws over them
+            rlDisableDepthMask();
+            for (int k = 0; k < TREE_KINDS; ++k) flushShadows(trees_[k].lo, treeSway(k));
+            rlEnableDepthMask();
+        }
+        for (int k = 0; k < TREE_KINDS; ++k) {
+            const float a = treeSway(k);
+            flush(trees_[k].hi, a); flush(trees_[k].lo, a); flush(trees_[k].sparse, a);
+        }
+        for (auto& g : grass_) { flush(g.hi, kGrassSway); flush(g.lo, kGrassSway); flush(g.sparse, kGrassSway); }
+        flush(litter_, 0.0f);
         rlEnableBackfaceCulling();
     }
 
@@ -204,7 +299,10 @@ public:
             if (d >= kTreeNear || !visible(t.pos, t.radius + 6)) continue;
             Lod& l = trees_[t.variant];
             draw(d < kTreeHi ? l.hi : (d < kTreeMid ? l.lo : l.sparse), t.xf);
-            if (t.litter && d < kLitterFar) draw(litter_, t.litterXf);
+            if (t.litter && t.litterRank < litterKeep(d, kTreeHi, kTreeMid)) draw(litter_, t.litterXf);
+            if (shadowA_ > 0.01f && d < kShadowDist)
+                for (Part& p : l.lo.parts) p.shadowQueue.push_back(t.shadowXf);
+            if (t.variant >= OAK0 && d < kLeafDist) cand_.push_back({t.pos, t.height, t.radius});
         }
     }
 
@@ -231,7 +329,7 @@ public:
                 for (const Blade& b : it->second) {
                     const float d = std::hypot(b.pos.x - focus_.x, b.pos.z - focus_.z);
                     if (d >= kGrassFar || !visible(b.pos, 2)) continue;
-                    if (b.kind == LITTER) { if (d < kLitterFar) draw(litter_, b.xf); }
+                    if (b.kind == LITTER) { if (d < kLitterFar && b.rank < litterKeep(d, kGrassHi, kGrassMid)) draw(litter_, b.xf); }
                     else {
                         Lod& l = grass_[b.kind];
                         draw(d < kGrassHi ? l.hi : (d < kGrassMid ? l.lo : l.sparse), b.xf);
@@ -242,11 +340,21 @@ public:
     }
 
 private:
-    struct Part { Mesh mesh; std::string tex; std::vector<Matrix> queue; };
+    struct Part { Mesh mesh; std::string tex; std::vector<Matrix> queue, shadowQueue; };
     struct Model3 { std::vector<Part> parts; float height = 0, radius = 0; Color colour{}; };
     struct Lod { Model3 hi, lo, sparse; };
-    struct Blade { Vector3 pos; Matrix xf; int kind; };      // kind: 0 fresh grass, 1 dried grass, LITTER
+    struct Blade { Vector3 pos; Matrix xf; int kind; float rank; };      // kind: 0 fresh grass, 1 dried grass, LITTER
     static constexpr int LITTER = 2;
+    static constexpr float kGrassSway = 0.12f;
+    struct WindLocs { int time = -1, amp = -1, invH = -1; };
+    struct Cand { Vector3 pos; float height, radius; };       // a broadleaf tree close enough to shed a leaf
+    struct Leaf { Vector3 pos; float phase, spin, yaw, size, age, rest, rx, rz; bool landed; };
+
+    // How far the tree sways at its very top, in metres: conifers are stiffer than broadleaf trees.
+    static float treeSway(int k) { return k < OAK0 ? 0.35f : (k < STREET0 ? 0.55f : 0.45f); }
+    // Fraction of leaf litter kept at distance d: all of it up close, thinning in two steps, like the trees.
+    static float litterKeep(float d, float hi, float mid) { return d < hi ? 1.0f : (d < mid ? 0.6f : 0.3f); }
+    static float rnd() { return (float)std::rand() / (float)RAND_MAX; }
 
     // Keep the tower yard and the Light's clearing empty, and nothing on the paving.
     static bool open(double x, double z, double yard) {
@@ -288,10 +396,10 @@ private:
                 const float s = 0.95f + 0.75f * (float)world::hash2(gx + 9, gz - 4);
                 const float yaw = 2 * PI * (float)world::hash2(gx - 2, gz + 3);
                 const Vector3 p{(float)x, (float)world::meshH(x, z) - 0.03f, (float)z};
-                if (grassHere) out.push_back({p, place(p, yaw, s, {0, 1, 0}), dry + dirt * 0.5 > 0.2 ? 1 : 0});
+                if (grassHere) out.push_back({p, place(p, yaw, s, {0, 1, 0}), dry + dirt * 0.5 > 0.2 ? 1 : 0, 1.0f});
                 if (litterHere) {
                     const Vector3 q{p.x, p.y + 0.06f, p.z};
-                    out.push_back({q, place(q, yaw * 3, 0.5f + 0.5f * s, normal(x, z)), LITTER});
+                    out.push_back({q, place(q, yaw * 3, 0.5f + 0.5f * s, normal(x, z)), LITTER, (float)world::hash2(gx + 19, gz - 23)});
                 }
             }
         }
@@ -306,12 +414,79 @@ private:
     static void draw(Model3& m, const Matrix& xf) {
         for (Part& p : m.parts) p.queue.push_back(xf);
     }
-    void flush(Model3& m) {
+    void setWind(const Shader& sh, const WindLocs& w, const Model3& m, float amp) const {
+        const float invH = m.height > 0.0f ? 1.0f / m.height : 0.0f;
+        SetShaderValue(sh, w.amp, &amp, SHADER_UNIFORM_FLOAT);
+        SetShaderValue(sh, w.invH, &invH, SHADER_UNIFORM_FLOAT);
+    }
+    void flush(Model3& m, float amp) {
+        setWind(shader_, mainLocs_, m, amp);
         for (Part& p : m.parts) {
             const auto it = mats_.find(p.tex);
             if (it != mats_.end() && !p.queue.empty())
                 DrawMeshInstanced(p.mesh, it->second, p.queue.data(), (int)p.queue.size());
             p.queue.clear();
+        }
+    }
+    void flushShadows(Model3& m, float amp) {
+        setWind(shadowShader_, shadowLocs_, m, amp);
+        for (Part& p : m.parts) {
+            const auto it = mats_.find(p.tex);
+            if (it != mats_.end() && !p.shadowQueue.empty()) {
+                Material mat = it->second;
+                mat.shader = shadowShader_;
+                DrawMeshInstanced(p.mesh, mat, p.shadowQueue.data(), (int)p.shadowQueue.size());
+            }
+            p.shadowQueue.clear();
+        }
+    }
+
+    // Every so often a leaf lets go of a nearby broadleaf tree, tumbles down on the wind, lies for a few seconds
+    // and fades away. Leaves are drawn with the leaf-litter model, scaled down.
+    void updateLeaves() {
+        const float dt = std::clamp(time_ - lastTime_, 0.0f, 0.05f);
+        lastTime_ = time_;
+        if (dt > 0.0f) {
+            spawnT_ -= dt;
+            if (spawnT_ <= 0.0f && !cand_.empty() && (int)leaves_.size() < kMaxLeaves) {
+                const Cand& c = cand_[(std::size_t)(rnd() * 0.999f * cand_.size())];
+                const float a = rnd() * 2 * PI, r = c.radius * 0.7f * std::sqrt(rnd());
+                Leaf l{};
+                l.pos = {c.pos.x + std::cos(a) * r, c.pos.y + c.height * (0.45f + 0.45f * rnd()), c.pos.z + std::sin(a) * r};
+                l.phase = rnd() * 2 * PI; l.spin = (rnd() - 0.5f) * 3.0f; l.yaw = rnd() * 2 * PI;
+                l.size = 0.10f + 0.07f * rnd();
+                leaves_.push_back(l);
+                spawnT_ = 0.2f + 0.6f * rnd();
+            }
+            for (Leaf& l : leaves_) {
+                l.age += dt;
+                if (!l.landed) {
+                    const float vx = 0.75f + 0.5f * std::sin(l.age * 1.7f + l.phase);
+                    const float vz = 0.5f + 0.5f * std::cos(l.age * 1.3f + l.phase * 1.7f);
+                    l.pos.x += vx * dt;
+                    l.pos.z += vz * dt;
+                    l.pos.y -= (0.6f + 0.25f * std::sin(l.age * 2.3f + l.phase)) * dt;
+                    l.yaw += l.spin * dt;
+                    l.rx = 0.8f * std::sin(l.age * 3.0f + l.phase);
+                    l.rz = 0.8f * std::cos(l.age * 2.4f + l.phase * 1.3f);
+                    const float ground = (float)world::meshH(l.pos.x, l.pos.z) + 0.05f;
+                    if (l.pos.y <= ground) { l.pos.y = ground; l.landed = true; }
+                } else {
+                    l.rest += dt;
+                    const float k = std::exp(-dt * 8.0f);
+                    l.rx *= k; l.rz *= k;
+                }
+            }
+            leaves_.erase(std::remove_if(leaves_.begin(), leaves_.end(), [&](const Leaf& l) {
+                return l.rest > 6.0f || std::hypot(l.pos.x - focus_.x, l.pos.z - focus_.z) > kLeafDist + 40.0f;
+            }), leaves_.end());
+        }
+        for (const Leaf& l : leaves_) {
+            if (!visible(l.pos, 2)) continue;
+            const float s = l.size * (l.rest > 5.0f ? std::max(0.0f, 6.0f - l.rest) : 1.0f);
+            const Matrix m = MatrixMultiply(MatrixMultiply(MatrixScale(s, s, s), MatrixRotateXYZ({l.rx, l.yaw, l.rz})),
+                                            MatrixTranslate(l.pos.x, l.pos.y, l.pos.z));
+            draw(litter_, m);
         }
     }
 
@@ -425,7 +600,13 @@ private:
     std::string dir_;
     bool ready_ = false, haveImpostors_ = false;
     float aspect_[TREE_KINDS] = {};
-    Shader shader_{};
+    Shader shader_{}, shadowShader_{};
+    WindLocs mainLocs_, shadowLocs_;
+    int sunLoc_ = -1, alphaLoc_ = -1;
+    float time_ = 0, lastTime_ = 0, spawnT_ = 0, shadowA_ = 0;
+    Vector3 sun_{0.4f, 0.8f, 0.3f};
+    std::vector<Cand> cand_;
+    std::vector<Leaf> leaves_;
     Material farMat_{};
     int focusLoc_ = -1, nearLoc_ = -1;
     Lod trees_[TREE_KINDS], grass_[2];
