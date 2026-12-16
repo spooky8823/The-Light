@@ -226,7 +226,8 @@ public:
 
     // ---- drawing ----------------------------------------------------------------------------------------
     // tint multiplies the model's texture: use it to match the day/night colour of the world (the model is unlit).
-    void draw(Color tint) const {
+    // depth: when given, draws every part with that material instead (used to render into the shadow map).
+    void draw(Color tint, const Material* depth = nullptr) const {
         if (!loaded_) return;
         const Matrix toWorld = MatrixMultiply(
             MatrixMultiply(MatrixTranslate(-origin_.x, -origin_.y, -origin_.z), MatrixScale(kScale, kScale, kScale)),
@@ -255,6 +256,7 @@ public:
                 part = MatrixMultiply(MatrixMultiply(MatrixTranslate(-c.x, -c.y, -c.z), MatrixRotate(steerAxis_, steerWheelAngle_)),
                                       MatrixTranslate(c.x, c.y, c.z));
             }
+            if (depth) { DrawMesh(model_.meshes[i], *depth, MatrixMultiply(part, toWorld)); continue; }
             // NOTE: Material only holds a pointer to its maps, so this edits the shared colour: put it back afterwards.
             Material& material = model_.materials[model_.meshMaterial[i]];
             const Color original = material.maps[MATERIAL_MAP_DIFFUSE].color;
@@ -263,13 +265,19 @@ public:
                 (unsigned char)(((int)original.g * (int)tint.g) / 255),
                 (unsigned char)(((int)original.b * (int)tint.b) / 255),
                 (unsigned char)(((int)original.a * (int)tint.a) / 255)};
-            DrawMesh(model_.meshes[i], material, MatrixMultiply(part, toWorld));
+            Material drawn = material;                  // same maps, but with the shadow-receiving shader
+            if (receiver_) drawn.shader = *receiver_;
+            DrawMesh(model_.meshes[i], drawn, MatrixMultiply(part, toWorld));
             material.maps[MATERIAL_MAP_DIFFUSE].color = original;
         }
         rlEnableBackfaceCulling();
     }
 
+    // Shader that also receives shadows (owned by shadow::System); null keeps raylib's default.
+    void setReceiver(const Shader* shader) { receiver_ = shader; }
+
 private:
+    const Shader* receiver_ = nullptr;
     enum class Kind { Body, Wheel, Door, Steering };
     struct Part { Kind kind = Kind::Body; int index = -1; };
     struct Wheel { Vector3 center; bool front; bool left; };                  // model units

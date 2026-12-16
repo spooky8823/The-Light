@@ -10,6 +10,7 @@
 #include <string>
 #include <vector>
 
+#include "shadow.hpp"
 #include "world.hpp"
 
 namespace roadmesh {
@@ -22,11 +23,14 @@ in vec3 vertexPosition;
 in vec4 vertexColor;
 in vec2 vertexTexCoord;
 uniform mat4 mvp;
+uniform mat4 matModel;
 out vec4 fragColor;
 out vec2 uv;
+out vec3 wpos;
 void main() {
     fragColor = vertexColor;
     uv = vertexTexCoord;
+    wpos = (matModel * vec4(vertexPosition, 1.0)).xyz;
     vec4 p = mvp * vec4(vertexPosition, 1.0);
     p.z -= 4.0e-7 * p.w;
     gl_Position = p;
@@ -35,6 +39,7 @@ void main() {
 inline const char* kFragment = R"(#version 330
 in vec4 fragColor;
 in vec2 uv;
+in vec3 wpos;
 uniform sampler2D texture0;     // valley road
 uniform sampler2D texture1;     // worn mountain road
 uniform vec4 colDiffuse;
@@ -44,7 +49,7 @@ void main() {
     vec4 a = texture(texture0, uv);
     vec4 b = texture(texture1, uv - vec2(2.0, 0.0));
     vec3 surface = uv.x < -0.5 ? vec3(1.0) : (uv.x > 1.5 ? b.rgb : a.rgb);
-    finalColor = vec4(surface * fragColor.rgb, 1.0) * colDiffuse;
+    finalColor = vec4(surface * fragColor.rgb * shadowMul(wpos, vec3(0.0, 1.0, 0.0), 0.2), 1.0) * colDiffuse;
 }
 )";
 
@@ -54,8 +59,8 @@ public:
     void init(const std::string& dir) {
         if (ready_) return;
         material_ = LoadMaterialDefault();
-        Shader shader = LoadShaderFromMemory(kVertex, kFragment);
-        if (shader.id > 0 && shader.id != rlGetShaderIdDefault()) material_.shader = shader;
+        Shader shader = LoadShaderFromMemory(shadow::withShadow(kVertex).c_str(), shadow::withShadow(kFragment).c_str());
+        if (shader.id > 0 && shader.id != rlGetShaderIdDefault()) { material_.shader = shader; shLocs_ = shadow::System::locate(shader); }
         else TraceLog(LOG_WARNING, "ROADS: depth-bias shader failed to build; roads may flicker at a distance");
         const char* files[2] = {"road_main.png", "road_worn.png"};
         for (int i = 0; i < 2; ++i) {
@@ -73,6 +78,8 @@ public:
         UnloadMaterial(material_);      // also unloads the shader (it is not the default one)
         ready_ = false;
     }
+    // Hands this frame's shadow map to the road shader; once per frame, before drawing.
+    void updateShadow() { if (ready_) shadow::system().upload(material_.shader, shLocs_); }
     void draw(const Mesh& mesh, float x, float z, Color tint) {
         if (!ready_ || mesh.vertexCount == 0) return;
         material_.maps[MATERIAL_MAP_DIFFUSE].color = tint;
@@ -80,6 +87,7 @@ public:
     }
 private:
     Material material_{};
+    shadow::Locs shLocs_;
     bool ready_ = false;
 };
 

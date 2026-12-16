@@ -326,11 +326,12 @@ public:
 
     // Draw with the origin at localPos (vehicle frame) turned localYaw about the vehicle's up axis; parent takes
     // vehicle-local metres to the world.
-    void drawAttached(const Matrix& parent, Vector3 localPos, float localYaw, Color tint = WHITE, bool firstPerson = false) const {
+    void drawAttached(const Matrix& parent, Vector3 localPos, float localYaw, Color tint = WHITE, bool firstPerson = false,
+                      const Material* depth = nullptr) const {
         if (!loaded_) return;
         const Matrix local = MatrixMultiply(MatrixMultiply(MatrixScale(scale_, scale_, scale_), MatrixRotate({0.0f, 1.0f, 0.0f}, localYaw)),
                                             MatrixTranslate(localPos.x, localPos.y + footOffset_, localPos.z));
-        drawMeshes(MatrixMultiply(model_.transform, MatrixMultiply(local, parent)), tint, firstPerson);
+        drawMeshes(MatrixMultiply(model_.transform, MatrixMultiply(local, parent)), tint, firstPerson, depth);
     }
 
     void update(float dt, Clip requested) {
@@ -356,7 +357,9 @@ public:
 
     // tint multiplies the model's textures: use it to match the day/night colour of the world.
     // firstPerson hides the head parts (hair, eyes, teeth...) so you can see your own body and hands.
-    void draw(Vector3 position, float yawRadians, Color tint = WHITE, bool firstPerson = false) const {
+    // depth: when given, draws the whole body with that material instead (used to render into the shadow map).
+    void draw(Vector3 position, float yawRadians, Color tint = WHITE, bool firstPerson = false,
+              const Material* depth = nullptr) const {
         if (!loaded_) return;
 
         // Rotate the horizontal center offset with James, keeping him over the
@@ -374,12 +377,17 @@ public:
         const Matrix matScale = MatrixScale(scale_, scale_, scale_);
         const Matrix matRotation = MatrixRotate({0, 1, 0}, yawRadians);
         const Matrix matTranslation = MatrixTranslate(modelOrigin.x, modelOrigin.y, modelOrigin.z);
-        drawMeshes(MatrixMultiply(model_.transform, MatrixMultiply(MatrixMultiply(matScale, matRotation), matTranslation)), tint, firstPerson);
+        drawMeshes(MatrixMultiply(model_.transform, MatrixMultiply(MatrixMultiply(matScale, matRotation), matTranslation)), tint, firstPerson, depth);
     }
 
+    // Shader that also receives shadows (owned by shadow::System); null keeps raylib's default.
+    void setReceiver(const Shader* shader) { receiver_ = shader; }
+
 private:
-    void drawMeshes(const Matrix& transform, Color tint, bool firstPerson) const {
+    const Shader* receiver_ = nullptr;
+    void drawMeshes(const Matrix& transform, Color tint, bool firstPerson, const Material* depth) const {
         for (int i = 0; i < model_.meshCount; ++i) {
+            if (depth) { DrawMesh(model_.meshes[i], *depth, transform); continue; }     // his shadow includes his head
             if (firstPerson && i < (int)hideInFirstPerson_.size() && hideInFirstPerson_[i]) continue;
             Material& material = model_.materials[model_.meshMaterial[i]];
             const Color original = material.maps[MATERIAL_MAP_DIFFUSE].color;
@@ -388,7 +396,9 @@ private:
                 (unsigned char)(((int)original.g * (int)tint.g) / 255),
                 (unsigned char)(((int)original.b * (int)tint.b) / 255),
                 (unsigned char)(((int)original.a * (int)tint.a) / 255)};
-            DrawMesh(model_.meshes[i], material, transform);
+            Material drawn = material;                  // same maps, but with the shadow-receiving shader
+            if (receiver_) drawn.shader = *receiver_;
+            DrawMesh(model_.meshes[i], drawn, transform);
             material.maps[MATERIAL_MAP_DIFFUSE].color = original;
         }
     }

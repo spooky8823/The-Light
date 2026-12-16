@@ -17,6 +17,7 @@
 
 #include "character.hpp"
 #include "roadmesh.hpp"
+#include "shadow.hpp"
 #include "truck.hpp"
 #include "vegetation.hpp"
 #include "world.hpp"
@@ -47,10 +48,26 @@ public:
     void drawTrees() const { veg::vegetation().drawChunk(veg_, cx_ * CHUNK_S, cz_ * CHUNK_S, CHUNK_S); }
 
     void draw(Color tint) const {
-        if (model_.meshCount > 0)
-            DrawModel(model_, Vector3{cx_ * CHUNK_S, 0, cz_ * CHUNK_S}, 1.0f, tint);
+        shadow::System& sh = shadow::system();
+        if (model_.meshCount > 0) {
+            if (sh.ready()) {
+                Material& m = sh.receiverMat();              // terrain that receives shadows
+                m.maps[MATERIAL_MAP_DIFFUSE].color = tint;
+                for (int i = 0; i < model_.meshCount; ++i)
+                    DrawMesh(model_.meshes[i], m, MatrixTranslate(cx_ * CHUNK_S, 0, cz_ * CHUNK_S));
+            } else {
+                DrawModel(model_, Vector3{cx_ * CHUNK_S, 0, cz_ * CHUNK_S}, 1.0f, tint);
+            }
+        }
         roadmesh::renderer().draw(roadMesh_, cx_ * CHUNK_S, cz_ * CHUNK_S, tint);
     }
+    // Terrain into the shadow map (mountains shade the valleys).
+    void drawShadow(const Material& depth) const {
+        for (int i = 0; i < model_.meshCount; ++i)
+            DrawMesh(model_.meshes[i], depth, MatrixTranslate(cx_ * CHUNK_S, 0, cz_ * CHUNK_S));
+    }
+    float centreX() const { return (cx_ + 0.5f) * CHUNK_S; }
+    float centreZ() const { return (cz_ + 0.5f) * CHUNK_S; }
 
 private:
     static float H(double x, double z) { return static_cast<float>(world::terrainH(x, z)); }
@@ -179,6 +196,12 @@ public:
         for (const auto& entry : chunks_) entry.second->draw(tint);
     }
     void drawTrees() const { for (const auto& entry : chunks_) entry.second->drawTrees(); }
+    void drawShadow(const Material& depth, Vector3 centre, float maxDist) const {
+        for (const auto& entry : chunks_) {
+            const Chunk& c = *entry.second;
+            if (std::hypot(c.centreX() - centre.x, c.centreZ() - centre.z) < maxDist + CHUNK_S) c.drawShadow(depth);
+        }
+    }
     void clear() { chunks_.clear(); }
     size_t count() const { return chunks_.size(); }
 
@@ -289,7 +312,11 @@ int main() {
     Image glowImg = GenImageGradientRadial(256, 256, 0.0f, WHITE, BLANK);
     Texture2D glow = LoadTextureFromImage(glowImg);
     UnloadImage(glowImg);
+    Image discImg = GenImageGradientRadial(256, 256, 0.85f, WHITE, BLANK);     // crisp disc for the sun and moon
+    Texture2D disc = LoadTextureFromImage(discImg);
+    UnloadImage(discImg);
 
+    shadow::system().init();
     roadmesh::renderer().init(std::string(GetApplicationDirectory()) + "assets/veg/");
     veg::vegetation().load(std::string(GetApplicationDirectory()) + "assets/veg/");
     ChunkManager chunks;
@@ -311,6 +338,7 @@ int main() {
             EndDrawing();
         }
         UnloadTexture(glow);
+        UnloadTexture(disc);
         CloseWindow();
         if (g_logFile != nullptr) std::fclose(g_logFile);
         return 1;
@@ -320,6 +348,10 @@ int main() {
     Truck truck;
     const std::string truckPath = std::string(GetApplicationDirectory()) + "assets/models/james_truck.glb";
     const bool haveTruck = truck.load(truckPath);
+    if (shadow::system().ready()) {
+        james.setReceiver(&shadow::system().receiverShader());
+        truck.setReceiver(&shadow::system().receiverShader());
+    }
     if (haveTruck) truck.place(12.0f, -12.0f, -PI / 2.0f);   // parked near James' start, driver's door facing him
     else TraceLog(LOG_WARNING, "TRUCK: could not load %s; continuing without the truck", truckPath.c_str());
 
@@ -580,6 +612,42 @@ int main() {
         }
 
         BeginDrawing();
+        if (!paused) animTime += GetFrameTime();
+
+        // The sun crosses the sky by day and the moon by night; whichever is up lights the world and casts shadows.
+        // Both sit on the sky dome, opposite each other.
+        const Vector3 sunDir = Vector3Normalize({std::cos(sunA), std::sin(sunA), 0.3f});
+        const Vector3 moonDir = Vector3Normalize({-std::cos(sunA), -std::sin(sunA), 0.2f});
+        const auto smooth = [](float a, float b, float x) {
+            const float t = std::clamp((x - a) / (b - a), 0.0f, 1.0f);
+            return t * t * (3.0f - 2.0f * t);
+        };
+        const bool sunUp = sunH >= 0.0f;
+        const float lightStrength = sunUp ? 0.9f * smooth(0.03f, 0.22f, sunH) : 0.45f * smooth(0.03f, 0.22f, -sunH);
+        Vector3 toLight = sunUp ? sunDir : moonDir;
+        toLight.y = std::max(toLight.y, 0.2f);                     // keep shadows from stretching to infinity at dawn
+        {
+            shadow::System& sh = shadow::system();
+            sh.beginFrame();
+            if (sh.ready() && lightStrength > 0.02f) {
+                const Vector3 shadowTint = sunUp ? Vector3{0.50f, 0.57f, 0.74f} : Vector3{0.60f, 0.66f, 0.85f};
+                sh.beginPass(pos, toLight, lightStrength, shadowTint);
+                chunks.drawShadow(sh.depthMat(), pos, 450.0f);
+                veg::vegetation().beginShadow(pos, animTime);
+                chunks.drawTrees();
+                veg::vegetation().endShadow();
+                if (haveTruck) truck.draw(WHITE, &sh.depthMat());
+                rlDisableBackfaceCulling();                                  // truck.draw() turns culling back on
+                if (ride != Ride::OnFoot) james.drawAttached(truck.bodyMatrix(), jLocal, jYaw, WHITE, false, &sh.depthMat());
+                else james.draw(pos, yaw, WHITE, false, &sh.depthMat());
+                sh.endPass();
+            } else {
+                sh.off();
+            }
+            sh.upload(sh.receiverShader(), sh.receiverLocs());
+            roadmesh::renderer().updateShadow();
+        }
+
         ClearBackground(sky);
         rlSetClipPlanes(firstPerson ? 0.02 : 0.05, 3000.0);   // takes effect at BeginMode3D
         BeginMode3D(cam);
@@ -590,10 +658,7 @@ int main() {
             (unsigned char)(125 + 130 * day), 255
         };
         chunks.draw(tint);
-        if (!paused) animTime += GetFrameTime();
-        const Vector3 sunDir = Vector3Normalize({std::cos(sunA) * 0.9f, std::max(sunH, 0.0f) + 0.05f, 0.35f});
-        const float shadowAlpha = std::clamp(sunH * 4.0f, 0.0f, 1.0f) * 0.30f;     // no shadows at night
-        veg::vegetation().begin(pos, cam, tint, animTime, sunDir, shadowAlpha);
+        veg::vegetation().begin(pos, cam, tint, animTime);
         chunks.drawTrees();
         veg::vegetation().drawGrass();
         veg::vegetation().end();
@@ -607,6 +672,26 @@ int main() {
         if (ride != Ride::OnFoot) james.drawAttached(truck.bodyMatrix(), jLocal, jYaw, jamesTint, firstPerson);
         else james.draw(pos, yaw, jamesTint, firstPerson);
 
+        // The sun and the moon themselves, far out on the sky dome (additive, so they glow against the sky).
+        {
+            const float R = 2600.0f;
+            BeginBlendMode(BLEND_ADDITIVE);
+            if (sunDir.y > -0.08f) {
+                const unsigned char a = (unsigned char)(255 * smooth(-0.08f, 0.1f, sunDir.y));
+                const Vector3 sp = Vector3Add(cam.position, Vector3Scale(sunDir, R));
+                const float warm = 1.0f - smooth(0.0f, 0.5f, sunDir.y);          // redder near the horizon
+                DrawBillboard(cam, glow, sp, R * 0.30f, Color{255, (unsigned char)(210 - 60 * warm), (unsigned char)(150 - 80 * warm), (unsigned char)(a * 0.55f)});
+                DrawBillboard(cam, glow, sp, R * 0.10f, Color{255, 236, (unsigned char)(190 - 80 * warm), a});
+                DrawBillboard(cam, disc, sp, R * 0.035f, Color{255, 250, (unsigned char)(230 - 90 * warm), a});
+            }
+            if (moonDir.y > -0.08f) {
+                const unsigned char a = (unsigned char)(255 * smooth(-0.08f, 0.1f, moonDir.y));
+                const Vector3 mp = Vector3Add(cam.position, Vector3Scale(moonDir, R));
+                DrawBillboard(cam, glow, mp, R * 0.16f, Color{120, 140, 200, (unsigned char)(a * 0.45f)});
+                DrawBillboard(cam, disc, mp, R * 0.030f, Color{225, 232, 255, a});
+            }
+            EndBlendMode();
+        }
         const Vector3 lp{
             (float)world::SPOT_A.x,
             (float)world::terrainH(world::SPOT_A.x, world::SPOT_A.z) + 2.0f,
@@ -669,7 +754,9 @@ int main() {
     chunks.clear();
     roadmesh::renderer().shutdown();
     veg::vegetation().shutdown();
+    shadow::system().shutdown();
     UnloadTexture(glow);
+    UnloadTexture(disc);
     CloseWindow();
     if (g_logFile != nullptr) std::fclose(g_logFile);
     return 0;

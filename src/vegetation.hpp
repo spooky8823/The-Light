@@ -3,7 +3,7 @@
 //   trees: full model -> thinned -> very sparse leaf cards -> flat picture of the tree (merged per chunk)
 //   grass: full clump -> thinner clump -> a few broad blades -> nothing (the ground is already green)
 // Every model is drawn instanced: one draw call per mesh per frame, however many copies there are.
-// Trees and grass sway in the wind (vertex shader), trees cast projected shadows that follow the sun, and
+// Trees and grass sway in the wind (vertex shader), trees cast and receive real shadow-map shadows, and
 // leaves now and then drift down from nearby broadleaf trees. Leaf litter thins out with distance like the rest.
 #pragma once
 #include <raylib.h>
@@ -19,6 +19,7 @@
 #include <unordered_map>
 #include <vector>
 
+#include "shadow.hpp"
 #include "world.hpp"
 
 namespace veg {
@@ -26,13 +27,13 @@ namespace veg {
 // kTreeHi is where the very first drop in detail happens (full model -> thinned), kTreeNear the last (model -> flat picture).
 inline constexpr float kTreeHi = 65.0f, kTreeMid = 110.0f, kTreeNear = 170.0f;
 inline constexpr float kGrassHi = 30.0f, kGrassMid = 50.0f, kGrassFar = 80.0f, kLitterFar = 80.0f;
-inline constexpr float kShadowDist = 70.0f, kLeafDist = 45.0f;
+inline constexpr float kShadowCasterR = 150.0f, kLeafDist = 45.0f;   // trees this close to the player cast into the shadow map
 inline constexpr int kMaxLeaves = 70;
 inline constexpr float kTreeCell = 7.5f, kGrassCell = 16.0f, kGrassStep = 1.15f;
 
 enum Variant { CONIFER0, CONIFER1, CONIFER2, OAK0, OAK1, OAK2, STREET0, STREET1, TREE_KINDS };
 
-struct Tree { Vector3 pos, up; Matrix xf, litterXf; int variant; float height, radius, litterRank, gx, gz; bool litter; };
+struct Tree { Vector3 pos; Matrix xf, litterXf; int variant; float height, radius, litterRank; bool litter; };
 struct ChunkVeg { std::vector<Tree> trees; Mesh farMesh{}; };
 
 // Wind: sways things more the higher up the model a vertex is (squared, so trunks and roots stay put), with slow
@@ -52,52 +53,32 @@ inline const char* kVs = R"(#version 330
 in vec3 vertexPosition; in vec2 vertexTexCoord; in vec4 vertexColor;
 in mat4 instanceTransform;
 uniform mat4 mvp;
-out vec2 uv; out vec4 col;
+out vec2 uv; out vec4 col; out vec3 wpos;
 void main() {
     uv = vertexTexCoord; col = vertexColor;
     vec4 wp = instanceTransform * vec4(vertexPosition, 1.0);
     wp.xyz += windOffset(instanceTransform[3].xyz, wp.xyz, vertexPosition.y);
+    wpos = wp.xyz;
     gl_Position = mvp * wp;
 }
 )";
-// Shadows: one soft, dappled canopy-shaped patch per tree, laid on the ground on the side away from the sun.
-// (Projecting the real leaf cards piled up into solid black streaks and broke on steep slopes.)
-inline const char* kShadowVs = R"(#version 330
-in vec3 vertexPosition; in vec2 vertexTexCoord;
-in mat4 instanceTransform;
-uniform mat4 mvp;
-out vec2 uv; out vec2 wxz;
-void main() {
-    uv = vertexTexCoord;
-    vec4 w = instanceTransform * vec4(vertexPosition, 1.0);
-    wxz = w.xz;
-    gl_Position = mvp * w;
-}
-)";
-inline const char* kShadowFs = R"(#version 330
-in vec2 uv; in vec2 wxz;
-uniform float uAlpha; uniform float uTime;
-out vec4 finalColor;
-float h(vec2 p) { return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453); }
-float vn(vec2 p) {
-    vec2 i = floor(p), f = fract(p); f = f * f * (3.0 - 2.0 * f);
-    return mix(mix(h(i), h(i + vec2(1, 0)), f.x), mix(h(i + vec2(0, 1)), h(i + vec2(1, 1)), f.x), f.y);
-}
-void main() {
-    float edge = 1.0 - smoothstep(0.2, 1.0, length(uv));
-    float d = 0.5 * vn(wxz * 1.3 + vec2(uTime * 0.35, uTime * 0.2)) + 0.5 * vn(wxz * 3.1 - vec2(uTime * 0.5, 0.0));
-    finalColor = vec4(0.0, 0.015, 0.0, uAlpha * edge * (0.5 + 0.7 * d));   // dappled, light shimmering through leaves
-}
-)";
+// uGround: 1 for grass and litter (they lie on the ground, so judge them like the ground), 0 for tree leaves.
 inline const char* kFs = R"(#version 330
-in vec2 uv; in vec4 col;
-uniform sampler2D texture0; uniform vec4 colDiffuse;
+in vec2 uv; in vec4 col; in vec3 wpos;
+uniform sampler2D texture0; uniform vec4 colDiffuse; uniform float uGround;
 out vec4 finalColor;
 void main() {
     vec4 t = texture(texture0, uv);
     if (t.a < 0.35) discard;
-    finalColor = vec4(t.rgb * col.rgb * colDiffuse.rgb, 1.0);
+    vec3 sm = uGround > 0.5 ? shadowMul(wpos, vec3(0.0, 1.0, 0.0), 0.12) : shadowMul(wpos, uLightDir, 0.35);
+    finalColor = vec4(t.rgb * col.rgb * colDiffuse.rgb * sm, 1.0);
 }
+)";
+// Depth-only version for the shadow map: leaves still cut out their shape.
+inline const char* kDepthLeafFs = R"(#version 330
+in vec2 uv;
+uniform sampler2D texture0;
+void main() { if (texture(texture0, uv).a < 0.35) discard; }
 )";
 // Far trees: the normal holds the tree's chunk-local position; trees close enough to be models are dropped.
 inline const char* kFarVs = R"(#version 330
@@ -129,18 +110,18 @@ public:
             out.insert(out.find('\n') + 1, kWindGlsl);
             return out;
         };
-        shader_ = LoadShaderFromMemory(withWind(kVs).c_str(), kFs);
+        shader_ = LoadShaderFromMemory(withWind(kVs).c_str(), shadow::withShadow(kFs).c_str());
         shader_.locs[SHADER_LOC_MATRIX_MODEL] = GetShaderLocationAttrib(shader_, "instanceTransform");
-        mainLocs_.time = GetShaderLocation(shader_, "uTime"); mainLocs_.amp = GetShaderLocation(shader_, "uAmp");
-        mainLocs_.invH = GetShaderLocation(shader_, "uInvH");
-        shadowMat_ = LoadMaterialDefault();
-        shadowMat_.shader = LoadShaderFromMemory(kShadowVs, kShadowFs);
-        shadowMat_.shader.locs[SHADER_LOC_MATRIX_MODEL] = GetShaderLocationAttrib(shadowMat_.shader, "instanceTransform");
-        shadowTimeLoc_ = GetShaderLocation(shadowMat_.shader, "uTime");
-        alphaLoc_ = GetShaderLocation(shadowMat_.shader, "uAlpha");
-        // unit square on the ground; its texcoords run -1..1 so the shader can soften the edge
-        shadowQuad_ = upload({-1, 0, -1, -1, 0, 1, 1, 0, 1, -1, 0, -1, 1, 0, 1, 1, 0, -1},
-                             {-1, -1, -1, 1, 1, 1, -1, -1, 1, 1, 1, -1}, {});
+        depthShader_ = LoadShaderFromMemory(withWind(kVs).c_str(), kDepthLeafFs);
+        depthShader_.locs[SHADER_LOC_MATRIX_MODEL] = GetShaderLocationAttrib(depthShader_, "instanceTransform");
+        for (int i = 0; i < 2; ++i) {
+            const Shader& sh = i ? depthShader_ : shader_;
+            WindLocs& w = i ? depthLocs_ : mainLocs_;
+            w.time = GetShaderLocation(sh, "uTime"); w.amp = GetShaderLocation(sh, "uAmp");
+            w.invH = GetShaderLocation(sh, "uInvH");
+        }
+        groundLoc_ = GetShaderLocation(shader_, "uGround");
+        shLocs_ = shadow::System::locate(shader_);
         farMat_ = LoadMaterialDefault();
         farMat_.shader = LoadShaderFromMemory(kFarVs, kFarFs);
         focusLoc_ = GetShaderLocation(farMat_.shader, "focus");
@@ -174,8 +155,7 @@ public:
         }
         mats_.clear();
         UnloadShader(shader_);
-        UnloadMaterial(shadowMat_);
-        UnloadMesh(shadowQuad_);
+        UnloadShader(depthShader_);
         UnloadMaterial(farMat_);
         cells_.clear();
         ready_ = false;
@@ -220,9 +200,6 @@ public:
                 tr.height = m.height * s;
                 tr.radius = m.radius * s;
                 tr.xf = place(tr.pos, yaw, s, {0, 1, 0});
-                tr.gx = (float)(sx / 3.0);                       // ground slope under the tree, for its shadow
-                tr.gz = (float)(sz / 3.0);
-                tr.up = Vector3Normalize({-tr.gx, 1.0f, -tr.gz});
                 tr.litterRank = (float)world::hash2(gx + 61, gz - 29);
                 tr.litter = k >= OAK0 && world::hash2(gx + 2, gz + 6) < 0.7;      // oak leaves under broadleaf trees
                 if (tr.litter) {
@@ -242,18 +219,28 @@ public:
         cv = ChunkVeg{};
     }
 
-    // time: seconds of game time (stops when paused). sunDir points towards the sun; shadowAlpha 0 = no shadows (night).
-    void begin(Vector3 focus, const Camera3D& cam, Color tint, float time = 0.0f,
-               Vector3 sunDir = {0.4f, 0.8f, 0.3f}, float shadowAlpha = 0.0f) {
+    // Shadow-map pass: call between System::beginPass() and endPass(); chunks' drawTrees() then queues every tree near
+    // the player (the cheaper "lo" model is plenty for a shadow) and endShadow() draws them depth-only.
+    void beginShadow(Vector3 focus, float time) {
+        if (!ready_) return;
         focus_ = focus;
         time_ = time;
-        sun_ = sunDir;
-        shadowA_ = shadowAlpha;
+        shadowPass_ = true;
+        SetShaderValue(depthShader_, depthLocs_.time, &time_, SHADER_UNIFORM_FLOAT);
+    }
+    void endShadow() {
+        if (!shadowPass_) return;
+        shadowPass_ = false;
+        for (int k = 0; k < TREE_KINDS; ++k) flushDepth(trees_[k].lo, treeSway(k));
+    }
+
+    // time: seconds of game time (stops when paused). Hands the current shadow map to the foliage shader.
+    void begin(Vector3 focus, const Camera3D& cam, Color tint, float time = 0.0f) {
+        focus_ = focus;
+        time_ = time;
         cand_.clear();
         SetShaderValue(shader_, mainLocs_.time, &time_, SHADER_UNIFORM_FLOAT);
-        shadowQueue_.clear();
-        SetShaderValue(shadowMat_.shader, shadowTimeLoc_, &time_, SHADER_UNIFORM_FLOAT);
-        SetShaderValue(shadowMat_.shader, alphaLoc_, &shadowA_, SHADER_UNIFORM_FLOAT);
+        shadow::system().upload(shader_, shLocs_);
         eye_ = cam.position;
         fwd_ = Vector2Normalize({cam.target.x - cam.position.x, cam.target.z - cam.position.z});
         tint_ = tint;
@@ -264,23 +251,25 @@ public:
     // Draws everything queued by drawChunk() and drawGrass().
     void end() {
         updateLeaves();
-        if (shadowA_ > 0.01f) {                           // shadows first, without writing depth, so grass draws over them
-            rlDisableDepthMask();
-            if (!shadowQueue_.empty())
-                DrawMeshInstanced(shadowQuad_, shadowMat_, shadowQueue_.data(), (int)shadowQueue_.size());
-            rlEnableDepthMask();
-        }
         for (int k = 0; k < TREE_KINDS; ++k) {
             const float a = treeSway(k);
-            flush(trees_[k].hi, a); flush(trees_[k].lo, a); flush(trees_[k].sparse, a);
+            flush(trees_[k].hi, a, 0.0f); flush(trees_[k].lo, a, 0.0f); flush(trees_[k].sparse, a, 0.0f);
         }
-        for (auto& g : grass_) { flush(g.hi, kGrassSway); flush(g.lo, kGrassSway); flush(g.sparse, kGrassSway); }
-        flush(litter_, 0.0f);
+        for (auto& g : grass_) { flush(g.hi, kGrassSway, 1.0f); flush(g.lo, kGrassSway, 1.0f); flush(g.sparse, kGrassSway, 1.0f); }
+        flush(litter_, 0.0f, 1.0f);
         rlEnableBackfaceCulling();
     }
 
     void drawChunk(const ChunkVeg& cv, float x0, float z0, float size) {
         if (!ready_) return;
+        if (shadowPass_) {                                // queue shadow casters only: lo models, no culling by view
+            const float sx = std::max({x0 - focus_.x, 0.0f, focus_.x - x0 - size});
+            const float sz = std::max({z0 - focus_.z, 0.0f, focus_.z - z0 - size});
+            if (sx * sx + sz * sz > kShadowCasterR * kShadowCasterR) return;
+            for (const Tree& t : cv.trees)
+                if (std::hypot(t.pos.x - focus_.x, t.pos.z - focus_.z) < kShadowCasterR) draw(trees_[t.variant].lo, t.xf);
+            return;
+        }
         const Vector3 mid{x0 + size / 2, 0, z0 + size / 2};
         if (haveImpostors_ && cv.farMesh.vertexCount > 0 && visible(mid, size)) {
             const float f[2] = {focus_.x - x0, focus_.z - z0};
@@ -299,7 +288,6 @@ public:
             Lod& l = trees_[t.variant];
             draw(d < kTreeHi ? l.hi : (d < kTreeMid ? l.lo : l.sparse), t.xf);
             if (t.litter && t.litterRank < litterKeep(d, kTreeHi, kTreeMid)) draw(litter_, t.litterXf);
-            if (shadowA_ > 0.01f && d < kShadowDist) shadowQueue_.push_back(shadowFor(t, std::clamp((kShadowDist - d) / 20.0f, 0.0f, 1.0f)));
             if (t.variant >= OAK0 && d < kLeafDist) cand_.push_back({t.pos, t.height, t.radius});
         }
     }
@@ -417,8 +405,9 @@ private:
         SetShaderValue(sh, w.amp, &amp, SHADER_UNIFORM_FLOAT);
         SetShaderValue(sh, w.invH, &invH, SHADER_UNIFORM_FLOAT);
     }
-    void flush(Model3& m, float amp) {
+    void flush(Model3& m, float amp, float ground) {
         setWind(shader_, mainLocs_, m, amp);
+        SetShaderValue(shader_, groundLoc_, &ground, SHADER_UNIFORM_FLOAT);
         for (Part& p : m.parts) {
             const auto it = mats_.find(p.tex);
             if (it != mats_.end() && !p.queue.empty())
@@ -426,20 +415,17 @@ private:
             p.queue.clear();
         }
     }
-    // The patch of shade under one tree: centred where the canopy's shadow lands (further away the lower the sun),
-    // stretched along the sun's direction, and laid flat on the slope the tree stands on.
-    Matrix shadowFor(const Tree& t, float fade) const {
-        const float hx = -sun_.x, hz = -sun_.z, hl = std::hypot(hx, hz);
-        const Vector3 dir = hl > 1e-4f ? Vector3{hx / hl, 0.0f, hz / hl} : Vector3{0.0f, 0.0f, 1.0f};
-        const float len = hl / std::max(sun_.y, 0.12f);            // metres of shadow per metre of height
-        const float shift = std::min(len * t.height * 0.55f, t.height * 1.6f);
-        const float r = t.radius * (t.variant < OAK0 ? 0.75f : 1.0f) * 0.95f;
-        const float across = r * fade, along = (r + std::min(len, 2.5f) * t.radius * 0.55f) * fade;
-        Vector3 c{t.pos.x + dir.x * shift, 0.0f, t.pos.z + dir.z * shift};
-        c.y = t.pos.y + 0.15f + t.gx * (c.x - t.pos.x) + t.gz * (c.z - t.pos.z) + 0.2f;
-        const Matrix tilt = QuaternionToMatrix(QuaternionFromVector3ToVector3({0, 1, 0}, t.up));
-        Matrix m = MatrixMultiply(MatrixMultiply(MatrixScale(across, 1.0f, along), MatrixRotateY(std::atan2(dir.x, dir.z))), tilt);
-        return MatrixMultiply(m, MatrixTranslate(c.x, c.y, c.z));
+    void flushDepth(Model3& m, float amp) {
+        setWind(depthShader_, depthLocs_, m, amp);
+        for (Part& p : m.parts) {
+            const auto it = mats_.find(p.tex);
+            if (it != mats_.end() && !p.queue.empty()) {
+                Material mat = it->second;
+                mat.shader = depthShader_;
+                DrawMeshInstanced(p.mesh, mat, p.queue.data(), (int)p.queue.size());
+            }
+            p.queue.clear();
+        }
     }
 
     // Every so often a leaf lets go of a nearby broadleaf tree, tumbles down on the wind, lies for a few seconds
@@ -602,13 +588,12 @@ private:
     bool ready_ = false, haveImpostors_ = false;
     float aspect_[TREE_KINDS] = {};
     Shader shader_{};
-    Material shadowMat_{};
-    Mesh shadowQuad_{};
-    WindLocs mainLocs_;
-    int shadowTimeLoc_ = -1, alphaLoc_ = -1;
-    std::vector<Matrix> shadowQueue_;
-    float time_ = 0, lastTime_ = 0, spawnT_ = 0, shadowA_ = 0;
-    Vector3 sun_{0.4f, 0.8f, 0.3f};
+    Shader depthShader_{};
+    WindLocs mainLocs_, depthLocs_;
+    shadow::Locs shLocs_;
+    int groundLoc_ = -1;
+    bool shadowPass_ = false;
+    float time_ = 0, lastTime_ = 0, spawnT_ = 0;
     std::vector<Cand> cand_;
     std::vector<Leaf> leaves_;
     Material farMat_{};
