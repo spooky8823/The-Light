@@ -17,6 +17,7 @@
 
 #include "character.hpp"
 #include "roadmesh.hpp"
+#include "settings.hpp"
 #include "shadow.hpp"
 #include "truck.hpp"
 #include "vegetation.hpp"
@@ -257,11 +258,11 @@ void logCallback(int level, const char* text, va_list args) {
 }
 
 // ---- pause menu ----------------------------------------------------------------------------------
-enum class MenuAction { None, Resume, Fullscreen, Quit };
+enum class MenuAction { None, Resume, Video, Fullscreen, Quit };
 
 MenuAction drawPauseMenu(int& selected) {
-    constexpr int ITEMS = 3;
-    static const char* labels[ITEMS] = {"Resume", "Fullscreen  (F11)", "Quit game"};
+    constexpr int ITEMS = 4;
+    static const char* labels[ITEMS] = {"Resume", "Video settings", "Fullscreen  (F11)", "Quit game"};
     const int sw = GetScreenWidth(), sh = GetScreenHeight();
 
     DrawRectangle(0, 0, sw, sh, Fade(BLACK, 0.62f));
@@ -296,6 +297,91 @@ MenuAction drawPauseMenu(int& selected) {
     DrawText(hint, (sw - MeasureText(hint, 16)) / 2, (int)(y0 + ITEMS * (bh + gap) + 14), 16, Color{170, 170, 180, 255});
     return action;
 }
+
+// ---- video settings page --------------------------------------------------------------------------
+struct VideoResult { bool back = false; bool changed = false; };
+
+// Rows: 0 shadow quality slider, 1 wind switch, 2 back. Keys: W/S choose, A/D or arrows adjust, Enter toggles.
+VideoResult drawVideoMenu(settings::Settings& st, int& selected) {
+    constexpr int ITEMS = 3;
+    static bool dragging = false;
+    const int sw = GetScreenWidth(), sh = GetScreenHeight();
+    VideoResult res;
+
+    DrawRectangle(0, 0, sw, sh, Fade(BLACK, 0.62f));
+    const char* title = "VIDEO SETTINGS";
+    DrawText(title, (sw - MeasureText(title, 44)) / 2, sh / 2 - 190, 44, RAYWHITE);
+
+    if (IsKeyPressed(KEY_DOWN) || IsKeyPressed(KEY_S)) selected = (selected + 1) % ITEMS;
+    if (IsKeyPressed(KEY_UP) || IsKeyPressed(KEY_W)) selected = (selected + ITEMS - 1) % ITEMS;
+
+    const Vector2 mouse = GetMousePosition();
+    const Vector2 mouseMove = GetMouseDelta();
+    const float bw = 520.0f, gap = 14.0f;
+    const float heights[ITEMS] = {92.0f, 52.0f, 52.0f};
+    const float x = (sw - bw) / 2.0f;
+    float y = sh / 2.0f - 120.0f;
+    const auto step = [](int key1, int key2) { return IsKeyPressed(key1) || IsKeyPressed(key2) || IsKeyPressedRepeat(key1) || IsKeyPressedRepeat(key2); };
+
+    for (int i = 0; i < ITEMS; ++i) {
+        const Rectangle r{x, y, bw, heights[i]};
+        y += heights[i] + gap;
+        const bool hover = CheckCollisionPointRec(mouse, r);
+        if (hover && (mouseMove.x != 0.0f || mouseMove.y != 0.0f)) selected = i;
+        const bool isSelected = (selected == i);
+        DrawRectangleRec(r, isSelected ? Color{70, 95, 140, 255} : Color{32, 34, 44, 255});
+        DrawRectangleLinesEx(r, 2.0f, isSelected ? Color{170, 200, 255, 255} : Color{70, 72, 86, 255});
+
+        if (i == 0) {
+            const int size = shadow::sizeForPercent(st.shadowPercent);
+            DrawText("Shadow quality", (int)r.x + 18, (int)r.y + 12, 22, RAYWHITE);
+            const char* value = st.shadowPercent == 0 ? "Off"
+                : TextFormat("%d%%   %d x %d", st.shadowPercent, size, size);
+            DrawText(value, (int)(r.x + bw - 18 - MeasureText(value, 22)), (int)r.y + 12, 22, Color{200, 220, 255, 255});
+            const Rectangle track{r.x + 18, r.y + 52, bw - 36, 8};
+            DrawRectangleRec(track, Color{20, 22, 30, 255});
+            DrawRectangleRec({track.x, track.y, track.width * st.shadowPercent / 100.0f, track.height}, Color{130, 175, 255, 255});
+            DrawCircle((int)(track.x + track.width * st.shadowPercent / 100.0f), (int)(track.y + 4), 11.0f, RAYWHITE);
+            const char* note = st.shadowPercent == 0 ? "Shadows are off (best performance)"
+                : TextFormat("Higher = sharper, smoother edges.  About %d MB of video memory", (int)((long long)size * size * 4 / (1024 * 1024)));
+            DrawText(note, (int)r.x + 18, (int)r.y + 68, 14, Color{170, 170, 185, 255});
+
+            const Rectangle grab{track.x - 12, track.y - 14, track.width + 24, track.height + 28};
+            if (IsMouseButtonPressed(MOUSE_BUTTON_LEFT) && CheckCollisionPointRec(mouse, grab)) { dragging = true; selected = 0; }
+            if (dragging) {
+                if (IsMouseButtonDown(MOUSE_BUTTON_LEFT)) {
+                    const int v = (int)std::lround(std::clamp((mouse.x - track.x) / track.width, 0.0f, 1.0f) * 100.0f);
+                    if (v != st.shadowPercent) { st.shadowPercent = v; res.changed = true; }
+                } else {
+                    dragging = false;
+                    res.changed = true;                       // let go: apply and save
+                }
+            }
+            if (isSelected) {
+                if (step(KEY_LEFT, KEY_A)) { st.shadowPercent = std::max(0, st.shadowPercent - 5); res.changed = true; }
+                if (step(KEY_RIGHT, KEY_D)) { st.shadowPercent = std::min(100, st.shadowPercent + 5); res.changed = true; }
+            }
+        } else if (i == 1) {
+            const char* label = "Trees and grass sway in the wind";
+            DrawText(label, (int)r.x + 18, (int)r.y + 15, 22, RAYWHITE);
+            const char* value = st.wind ? "ON" : "OFF";
+            DrawText(value, (int)(r.x + bw - 18 - MeasureText(value, 22)), (int)r.y + 15, 22,
+                     st.wind ? Color{140, 230, 150, 255} : Color{230, 140, 140, 255});
+            const bool flip = (hover && IsMouseButtonPressed(MOUSE_BUTTON_LEFT)) ||
+                              (isSelected && (IsKeyPressed(KEY_ENTER) || IsKeyPressed(KEY_SPACE) || IsKeyPressed(KEY_LEFT) ||
+                                              IsKeyPressed(KEY_RIGHT) || IsKeyPressed(KEY_A) || IsKeyPressed(KEY_D)));
+            if (flip) { selected = 1; st.wind = !st.wind; res.changed = true; }
+        } else {
+            const char* label = "Back";
+            DrawText(label, (int)(r.x + (bw - MeasureText(label, 22)) / 2.0f), (int)r.y + 15, 22, RAYWHITE);
+            if ((hover && IsMouseButtonPressed(MOUSE_BUTTON_LEFT)) || (isSelected && (IsKeyPressed(KEY_ENTER) || IsKeyPressed(KEY_SPACE))))
+                res.back = true;
+        }
+    }
+    const char* hint = "Esc: back     W/S or mouse: choose     A/D or drag: adjust     Enter / click: toggle";
+    DrawText(hint, (sw - MeasureText(hint, 16)) / 2, (int)(y + 6), 16, Color{170, 170, 180, 255});
+    return res;
+}
 } // namespace
 
 int main() {
@@ -319,6 +405,9 @@ int main() {
     shadow::system().init();
     roadmesh::renderer().init(std::string(GetApplicationDirectory()) + "assets/veg/");
     veg::vegetation().load(std::string(GetApplicationDirectory()) + "assets/veg/");
+    settings::Settings cfg = settings::load();
+    shadow::system().setPercent(cfg.shadowPercent);
+    veg::vegetation().setWindEnabled(cfg.wind);
     ChunkManager chunks;
     Character james;
     const std::string modelPath = std::string(GetApplicationDirectory()) + "assets/models/james.glb";
@@ -370,6 +459,7 @@ int main() {
     float animTime = 0.0f;                          // drives wind and falling leaves; frozen while paused
     bool quit = false;
     int menuSelected = 0;
+    int menuPage = 0;                               // 0 = pause menu, 1 = video settings
     int skipMouseFrames = 0;
 
     // Getting in and out of the truck. While not OnFoot, James is positioned in the truck's own frame.
@@ -390,6 +480,7 @@ int main() {
     auto setPaused = [&](bool value) {
         paused = value;
         menuSelected = 0;
+        menuPage = 0;
         TraceLog(LOG_INFO, "GAME: %s", paused ? "paused" : "resumed");
         if (paused) {
             EnableCursor();
@@ -400,7 +491,10 @@ int main() {
     };
 
     while (!quit && !WindowShouldClose()) {
-        if (IsKeyPressed(KEY_ESCAPE)) setPaused(!paused);
+        if (IsKeyPressed(KEY_ESCAPE)) {
+            if (paused && menuPage == 1) { menuPage = 0; menuSelected = 1; settings::save(cfg); }   // back out of video settings
+            else setPaused(!paused);
+        }
         if (IsKeyPressed(KEY_F11)) ToggleBorderlessWindowed();
 
         const float dt = paused ? 0.0f : std::min(GetFrameTime(), 0.05f);
@@ -629,10 +723,12 @@ int main() {
         {
             shadow::System& sh = shadow::system();
             sh.beginFrame();
+            if (!IsMouseButtonDown(MOUSE_BUTTON_LEFT)) sh.setPercent(cfg.shadowPercent);   // not while dragging the slider
+            veg::vegetation().setWindEnabled(cfg.wind);
             const Vector3 shadowTint = sunUp ? Vector3{0.50f, 0.57f, 0.74f} : Vector3{0.60f, 0.66f, 0.85f};
-            if (sh.ready() && lightStrength > 0.02f && !sh.due()) {
+            if (sh.enabled() && lightStrength > 0.02f && !sh.due()) {
                 sh.reuse(lightStrength, shadowTint);                 // between renders, keep the last shadow map
-            } else if (sh.ready() && lightStrength > 0.02f) {
+            } else if (sh.enabled() && lightStrength > 0.02f) {
                 sh.beginPass(pos, toLight, lightStrength, shadowTint);
                 chunks.drawShadow(sh.depthMat(), pos, 450.0f);
                 veg::vegetation().beginShadow(pos, animTime);
@@ -740,9 +836,14 @@ int main() {
             }
         }
 
-        if (paused) {
+        if (paused && menuPage == 1) {
+            const VideoResult vr = drawVideoMenu(cfg, menuSelected);
+            if (vr.changed && !IsMouseButtonDown(MOUSE_BUTTON_LEFT)) settings::save(cfg);
+            if (vr.back) { menuPage = 0; menuSelected = 1; settings::save(cfg); }
+        } else if (paused) {
             switch (drawPauseMenu(menuSelected)) {
                 case MenuAction::Resume: setPaused(false); break;
+                case MenuAction::Video: menuPage = 1; menuSelected = 0; break;
                 case MenuAction::Fullscreen: ToggleBorderlessWindowed(); break;
                 case MenuAction::Quit: quit = true; break;
                 case MenuAction::None: break;
@@ -751,6 +852,7 @@ int main() {
         EndDrawing();
     }
 
+    settings::save(cfg);
     james.release();      // free GPU resources while the GL context still exists
     truck.release();
     chunks.clear();

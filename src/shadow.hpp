@@ -12,9 +12,16 @@
 
 namespace shadow {
 
-inline constexpr int kSize = 2048;          // shadow map resolution (texels per side); 4096 is sharper but costs fps
+inline constexpr int kMinSize = 512, kMaxSize = 8192;   // shadow map resolution range (texels per side)
 inline constexpr float kRadius = 90.0f;     // half-width of the shadowed area around the player, in metres
-inline constexpr int kUpdateEvery = 2;      // re-render the map every Nth frame (1 = every frame); in between it is reused
+
+// Settings slider -> shadow map size. 0 = off; otherwise the size grows in a straight line from 512 (1%) to 8192 (100%),
+// rounded to a multiple of 256. 20% is 2048, 50% is 4352 and 100% is 8192 (about 256 MB of video memory).
+inline int sizeForPercent(int percent) {
+    if (percent <= 0) return 0;
+    const float t = std::min(percent, 100) / 100.0f;
+    return std::clamp((int)std::lround((kMinSize + (kMaxSize - kMinSize) * t) / 256.0f) * 256, kMinSize, kMaxSize);
+}
 inline constexpr float kSpan = 1200.0f;     // depth range the light sees, in metres (mountains toward the sun still cast)
 inline constexpr int kSlot = 10;            // texture unit the shadow map is bound to
 
@@ -25,6 +32,8 @@ inline constexpr int kSlot = 10;            // texture unit the shadow map is bo
 inline const char* kGlsl = R"(
 uniform sampler2D shadowMap; uniform mat4 lightVP; uniform vec3 uLightDir;
 uniform float uShadowStr; uniform vec3 uShadowTint;
+uniform float uShadowTexel;     // 1 / shadow map size
+uniform float uShadowSpread;    // 0: 4 close taps; > 0: 3x3 taps this many texels apart (smoothest edges)
 float shadowDepthAt(vec2 uv) { return textureLod(shadowMap, uv, 0.0).r; }
 // soft: 4 taps (smooth edges) or 1 tap (cheap, for grass and litter where overdraw is heavy)
 vec3 shadowCore(vec3 wp, vec3 n, float bias, bool soft) {
@@ -35,11 +44,18 @@ vec3 shadowCore(vec3 wp, vec3 n, float bias, bool soft) {
     vec3 c = lp.xyz / lp.w * 0.5 + 0.5;
     float edge = max(abs(c.x * 2.0 - 1.0), abs(c.y * 2.0 - 1.0));
     if (edge >= 1.0 || c.z >= 1.0 || c.z <= 0.0) return vec3(1.0);
-    float b = (bias + 0.4 * (1.0 - clamp(ndl, 0.0, 1.0))) / @SPAN@;
+    float texelWorld = uShadowTexel * (2.0 * @RADIUS@);          // metres per shadow texel: coarser maps need more bias
+    float b = (bias + max(texelWorld - 0.09, 0.0) * 1.5 + 0.4 * (1.0 - clamp(ndl, 0.0, 1.0))) / @SPAN@;
     float z = c.z - b;
     float lit;
-    if (soft) {
-        float o = 0.75 / @RES@;
+    if (soft && uShadowSpread > 0.0) {
+        float s = uShadowSpread * uShadowTexel;
+        lit = 0.0;
+        for (int x = -1; x <= 1; ++x)
+            for (int y = -1; y <= 1; ++y) lit += step(z, shadowDepthAt(c.xy + vec2(float(x), float(y)) * s));
+        lit /= 9.0;
+    } else if (soft) {
+        float o = 0.75 * uShadowTexel;
         lit = 0.25 * (step(z, shadowDepthAt(c.xy + vec2(-o, -o))) + step(z, shadowDepthAt(c.xy + vec2(o, -o)))
                     + step(z, shadowDepthAt(c.xy + vec2(-o, o))) + step(z, shadowDepthAt(c.xy + vec2(o, o))));
     } else {
@@ -61,7 +77,7 @@ inline std::string withShadow(const char* src) {
             glsl.replace(p, token.size(), value);
     };
     sub("@SPAN@", std::to_string(kSpan));
-    sub("@RES@", std::to_string((float)kSize));
+    sub("@RADIUS@", std::to_string(kRadius));
     std::string out = src;
     out.insert(out.find('\n') + 1, glsl);
     return out;
@@ -99,30 +115,13 @@ void main() {
 }
 )";
 
-struct Locs { int map = -1, vp = -1, dir = -1, str = -1, tint = -1; };
+struct Locs { int map = -1, vp = -1, dir = -1, str = -1, tint = -1, texel = -1, spread = -1; };
 
 class System {
 public:
+    // Builds the shaders. The shadow map itself is created by setPercent() / resize().
     void init() {
         if (ready_) return;
-        // depth texture + framebuffer without a colour attachment
-        fbo_.id = rlLoadFramebuffer();
-        fbo_.texture.width = kSize;
-        fbo_.texture.height = kSize;
-        if (fbo_.id > 0) {
-            rlEnableFramebuffer(fbo_.id);
-            fbo_.depth.id = rlLoadTextureDepth(kSize, kSize, false);
-            fbo_.depth.width = kSize;
-            fbo_.depth.height = kSize;
-            fbo_.depth.mipmaps = 1;
-            rlFramebufferAttach(fbo_.id, fbo_.depth.id, RL_ATTACHMENT_DEPTH, RL_ATTACHMENT_TEXTURE2D, 0);
-            const bool ok = rlFramebufferComplete(fbo_.id);
-            rlDisableFramebuffer();
-            if (!ok) { TraceLog(LOG_WARNING, "SHADOW: framebuffer incomplete, shadows disabled"); return; }
-        } else {
-            TraceLog(LOG_WARNING, "SHADOW: could not create framebuffer, shadows disabled");
-            return;
-        }
         depthMat_ = LoadMaterialDefault();
         depthMat_.shader = LoadShaderFromMemory(kDepthVs, kDepthFs);
         recvMat_ = LoadMaterialDefault();
@@ -132,14 +131,27 @@ public:
         if (!ready_) TraceLog(LOG_WARNING, "SHADOW: shaders failed to build, shadows disabled");
     }
     void shutdown() {
-        if (fbo_.id > 0) rlUnloadFramebuffer(fbo_.id);   // also frees the attached depth texture
-        fbo_ = {};
+        destroyMap();
         if (depthMat_.maps) UnloadMaterial(depthMat_);
         if (recvMat_.maps) UnloadMaterial(recvMat_);
         depthMat_ = {}; recvMat_ = {};
         ready_ = false;
     }
-    bool ready() const { return ready_; }
+    // Settings slider (0..100): picks the map size, how smooth the edges are, and how often the map is redrawn.
+    // Call between frames (not inside a shadow pass); changing the size allocates a new map, so avoid doing it every frame.
+    void setPercent(int percent) {
+        if (!ready_ || percent == percent_) return;
+        percent_ = percent;
+        const int size = sizeForPercent(percent);
+        updateEvery_ = percent >= 50 ? 1 : 2;
+        spread_ = 0.0f;
+        if (percent >= 60 && size > 0) spread_ = std::clamp(0.04f / (2.0f * kRadius / (float)size), 1.0f, 2.5f);
+        resize(size);
+    }
+    int mapSize() const { return size_; }
+
+    bool ready() const { return ready_; }                 // shaders built (terrain etc. can use them)
+    bool enabled() const { return ready_ && size_ > 0; }  // a shadow map exists, i.e. shadows are switched on
 
     // Material used to draw things into the shadow map (depth only).
     const Material& depthMat() const { return depthMat_; }
@@ -155,6 +167,8 @@ public:
         l.dir = GetShaderLocation(s, "uLightDir");
         l.str = GetShaderLocation(s, "uShadowStr");
         l.tint = GetShaderLocation(s, "uShadowTint");
+        l.texel = GetShaderLocation(s, "uShadowTexel");
+        l.spread = GetShaderLocation(s, "uShadowSpread");
         return l;
     }
     // Hands this frame's light to a shader. Cheap; call once per frame per receiving shader.
@@ -166,6 +180,9 @@ public:
         if (l.dir >= 0) SetShaderValue(s, l.dir, &dir_, SHADER_UNIFORM_VEC3);
         if (l.str >= 0) SetShaderValue(s, l.str, &strength_, SHADER_UNIFORM_FLOAT);
         if (l.tint >= 0) SetShaderValue(s, l.tint, &tint_, SHADER_UNIFORM_VEC3);
+        const float texel = size_ > 0 ? 1.0f / (float)size_ : 1.0f;
+        if (l.texel >= 0) SetShaderValue(s, l.texel, &texel, SHADER_UNIFORM_FLOAT);
+        if (l.spread >= 0) SetShaderValue(s, l.spread, &spread_, SHADER_UNIFORM_FLOAT);
     }
 
     // Start of every frame: the shadow map must not be bound while it is being rendered into.
@@ -177,7 +194,7 @@ public:
 
     // True when the map should be re-rendered this frame (every kUpdateEvery frames, or when it holds nothing yet).
     bool due() {
-        if (!valid_ || ++frame_ >= kUpdateEvery) { frame_ = 0; return true; }
+        if (!valid_ || ++frame_ >= updateEvery_) { frame_ = 0; return true; }
         return false;
     }
     // Skipped frame: keep last frame's map and matrices (they match each other), just rebind it.
@@ -197,7 +214,7 @@ public:
         const Vector3 r = Vector3Normalize(Vector3CrossProduct(f, up));
         const Vector3 u = Vector3CrossProduct(r, f);
         // snap the centre to whole texels in light space so the shadows don't crawl as the player moves
-        const float texel = 2.0f * kRadius / (float)kSize;
+        const float texel = 2.0f * kRadius / (float)size_;
         const float cx = Vector3DotProduct(center, r), cy = Vector3DotProduct(center, u);
         const float sx = std::floor(cx / texel) * texel - cx, sy = std::floor(cy / texel) * texel - cy;
         const Vector3 c{center.x + r.x * sx + u.x * sy, center.y + r.y * sx + u.y * sy, center.z + r.z * sx + u.z * sy};
@@ -228,8 +245,41 @@ public:
     void off() { strength_ = 0.0f; valid_ = false; }
 
 private:
+    void destroyMap() {
+        if (fbo_.id > 0) rlUnloadFramebuffer(fbo_.id);   // also frees the attached depth texture
+        fbo_ = {};
+        size_ = 0;
+        valid_ = false;
+    }
+    void resize(int size) {
+        if (size == size_) return;
+        destroyMap();
+        if (size <= 0) return;
+        fbo_.id = rlLoadFramebuffer();
+        fbo_.texture.width = size;
+        fbo_.texture.height = size;
+        bool ok = false;
+        if (fbo_.id > 0) {
+            rlEnableFramebuffer(fbo_.id);
+            fbo_.depth.id = rlLoadTextureDepth(size, size, false);
+            fbo_.depth.width = size;
+            fbo_.depth.height = size;
+            fbo_.depth.mipmaps = 1;
+            rlFramebufferAttach(fbo_.id, fbo_.depth.id, RL_ATTACHMENT_DEPTH, RL_ATTACHMENT_TEXTURE2D, 0);
+            ok = rlFramebufferComplete(fbo_.id);
+            rlDisableFramebuffer();
+        }
+        if (!ok) {
+            TraceLog(LOG_WARNING, "SHADOW: could not create a %dx%d shadow map, shadows disabled", size, size);
+            destroyMap();
+            return;
+        }
+        size_ = size;
+        TraceLog(LOG_INFO, "SHADOW: %dx%d shadow map", size, size);
+    }
     bool ready_ = false, valid_ = false;
-    int frame_ = 0;
+    int frame_ = 0, size_ = 0, percent_ = -1, updateEvery_ = 2;
+    float spread_ = 0.0f;
     RenderTexture2D fbo_{};
     Material depthMat_{}, recvMat_{};
     Locs recvLocs_{};

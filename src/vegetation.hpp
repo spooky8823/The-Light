@@ -219,6 +219,8 @@ public:
         cv = ChunkVeg{};
     }
 
+    void setWindEnabled(bool on) { windOn_ = on; }
+
     // Shadow-map pass: call between System::beginPass() and endPass(); chunks' drawTrees() then queues every tree near
     // the player (the cheaper "lo" model close by, the sparse one further out) and endShadow() draws them depth-only.
     void beginShadow(Vector3 focus, float time) {
@@ -405,6 +407,7 @@ private:
     }
     void setWind(const Shader& sh, const WindLocs& w, const Model3& m, float amp) const {
         const float invH = m.height > 0.0f ? 1.0f / m.height : 0.0f;
+        amp *= windOn_ ? 1.0f : 0.0f;                 // settings: wind off = everything stands still
         SetShaderValue(sh, w.amp, &amp, SHADER_UNIFORM_FLOAT);
         SetShaderValue(sh, w.invH, &invH, SHADER_UNIFORM_FLOAT);
     }
@@ -595,7 +598,7 @@ private:
     WindLocs mainLocs_, depthLocs_;
     shadow::Locs shLocs_;
     int groundLoc_ = -1;
-    bool shadowPass_ = false;
+    bool shadowPass_ = false, windOn_ = true;
     float time_ = 0, lastTime_ = 0, spawnT_ = 0;
     std::vector<Cand> cand_;
     std::vector<Leaf> leaves_;
