@@ -19,6 +19,7 @@
 #include "roadmesh.hpp"
 #include "settings.hpp"
 #include "shadow.hpp"
+#include "sky.hpp"
 #include "truck.hpp"
 #include "vegetation.hpp"
 #include "world.hpp"
@@ -403,6 +404,7 @@ int main() {
     UnloadImage(discImg);
 
     shadow::system().init();
+    sky::sky().init();
     roadmesh::renderer().init(std::string(GetApplicationDirectory()) + "assets/veg/");
     veg::vegetation().load(std::string(GetApplicationDirectory()) + "assets/veg/");
     settings::Settings cfg = settings::load();
@@ -747,13 +749,17 @@ int main() {
         }
 
         ClearBackground(sky);
+        sky::sky().draw(cam, sunDir, moonDir, animTime, sunA);                 // dawn / day / dusk / night gradient with the sun's glow
         rlSetClipPlanes(firstPerson ? 0.02 : 0.05, 3000.0);   // takes effect at BeginMode3D
         BeginMode3D(cam);
 
+        // Around sunrise and sunset the light turns golden: pull blue (and a little green) out of everything lit.
+        const float golden = std::exp(-(sunH * sunH) / 0.045f);
+        const float gG = 1.0f - 0.10f * golden, gB = 1.0f - 0.32f * golden;
         const Color tint{
             (unsigned char)(70 + 185 * day),
-            (unsigned char)(85 + 170 * day),
-            (unsigned char)(125 + 130 * day), 255
+            (unsigned char)((85 + 170 * day) * gG),
+            (unsigned char)((125 + 130 * day) * gB), 255
         };
         chunks.draw(tint);
         veg::vegetation().begin(pos, cam, tint, animTime);
@@ -763,8 +769,8 @@ int main() {
         // James is drawn unlit, so tint him like the terrain (a little brighter at night so he stays readable).
         const Color jamesTint{
             (unsigned char)(105 + 150 * day),
-            (unsigned char)(120 + 135 * day),
-            (unsigned char)(160 + 95 * day), 255
+            (unsigned char)((120 + 135 * day) * gG),
+            (unsigned char)((160 + 95 * day) * gB), 255
         };
         if (haveTruck) truck.draw(jamesTint);      // unlit like James, so it gets the same night brightening
         if (ride != Ride::OnFoot) james.drawAttached(truck.bodyMatrix(), jLocal, jYaw, jamesTint, firstPerson);
@@ -774,13 +780,18 @@ int main() {
         {
             const float R = 2600.0f;
             BeginBlendMode(BLEND_ADDITIVE);
+            rlDisableDepthMask();                       // layers must not hide each other (that cut the sun's edge)
             if (sunDir.y > -0.08f) {
                 const unsigned char a = (unsigned char)(255 * smooth(-0.08f, 0.1f, sunDir.y));
                 const Vector3 sp = Vector3Add(cam.position, Vector3Scale(sunDir, R));
-                const float warm = 1.0f - smooth(0.0f, 0.5f, sunDir.y);          // redder near the horizon
-                DrawBillboard(cam, glow, sp, R * 0.30f, Color{255, (unsigned char)(210 - 60 * warm), (unsigned char)(150 - 80 * warm), (unsigned char)(a * 0.55f)});
-                DrawBillboard(cam, glow, sp, R * 0.10f, Color{255, 236, (unsigned char)(190 - 80 * warm), a});
-                DrawBillboard(cam, disc, sp, R * 0.035f, Color{255, 250, (unsigned char)(230 - 90 * warm), a});
+                const float warm = 1.0f - smooth(0.0f, 0.45f, sunDir.y);         // 1 on the horizon: yellow turns orange
+                const float big = 1.0f + 0.5f * warm;                            // and the sun looks larger when low
+                const Color halo = lerpColor(Color{255, 215, 140, 255}, Color{255, 105, 25, 255}, warm);
+                const Color mid = lerpColor(Color{255, 236, 170, 255}, Color{255, 135, 35, 255}, warm);
+                const Color core = lerpColor(Color{255, 248, 225, 255}, Color{255, 170, 55, 255}, warm);
+                DrawBillboard(cam, glow, sp, R * 0.34f * big, Fade(halo, 0.55f * a / 255.0f));
+                DrawBillboard(cam, glow, sp, R * 0.11f * big, Fade(mid, a / 255.0f));
+                DrawBillboard(cam, disc, sp, R * 0.038f * big, Fade(core, a / 255.0f));
             }
             if (moonDir.y > -0.08f) {
                 const unsigned char a = (unsigned char)(255 * smooth(-0.08f, 0.1f, moonDir.y));
@@ -789,6 +800,7 @@ int main() {
                 DrawBillboard(cam, disc, mp, R * 0.030f, Color{225, 232, 255, a});
             }
             EndBlendMode();
+            rlEnableDepthMask();
         }
         const Vector3 lp{
             (float)world::SPOT_A.x,
@@ -859,6 +871,7 @@ int main() {
     roadmesh::renderer().shutdown();
     veg::vegetation().shutdown();
     shadow::system().shutdown();
+    sky::sky().shutdown();
     UnloadTexture(glow);
     UnloadTexture(disc);
     CloseWindow();
