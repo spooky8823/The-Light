@@ -12,8 +12,9 @@
 
 namespace shadow {
 
-inline constexpr int kSize = 4096;          // shadow map resolution (texels per side); 2048 if a GPU struggles
-inline constexpr float kRadius = 100.0f;    // half-width of the shadowed area around the player, in metres
+inline constexpr int kSize = 2048;          // shadow map resolution (texels per side); 4096 is sharper but costs fps
+inline constexpr float kRadius = 90.0f;     // half-width of the shadowed area around the player, in metres
+inline constexpr int kUpdateEvery = 2;      // re-render the map every Nth frame (1 = every frame); in between it is reused
 inline constexpr float kSpan = 1200.0f;     // depth range the light sees, in metres (mountains toward the sun still cast)
 inline constexpr int kSlot = 10;            // texture unit the shadow map is bound to
 
@@ -24,7 +25,9 @@ inline constexpr int kSlot = 10;            // texture unit the shadow map is bo
 inline const char* kGlsl = R"(
 uniform sampler2D shadowMap; uniform mat4 lightVP; uniform vec3 uLightDir;
 uniform float uShadowStr; uniform vec3 uShadowTint;
-vec3 shadowMul(vec3 wp, vec3 n, float bias) {
+float shadowDepthAt(vec2 uv) { return textureLod(shadowMap, uv, 0.0).r; }
+// soft: 4 taps (smooth edges) or 1 tap (cheap, for grass and litter where overdraw is heavy)
+vec3 shadowCore(vec3 wp, vec3 n, float bias, bool soft) {
     if (uShadowStr <= 0.001) return vec3(1.0);
     n = normalize(n);
     float ndl = dot(n, uLightDir);
@@ -32,24 +35,35 @@ vec3 shadowMul(vec3 wp, vec3 n, float bias) {
     vec3 c = lp.xyz / lp.w * 0.5 + 0.5;
     float edge = max(abs(c.x * 2.0 - 1.0), abs(c.y * 2.0 - 1.0));
     if (edge >= 1.0 || c.z >= 1.0 || c.z <= 0.0) return vec3(1.0);
-    float b = (bias + 0.4 * (1.0 - clamp(ndl, 0.0, 1.0))) / 1200.0;
-    float lit = 0.0;
-    for (int x = -1; x <= 1; ++x)
-        for (int y = -1; y <= 1; ++y)
-            lit += step(c.z - b, textureLod(shadowMap, c.xy + vec2(float(x), float(y)) * (1.5 / 4096.0), 0.0).r);
-    lit /= 9.0;
+    float b = (bias + 0.4 * (1.0 - clamp(ndl, 0.0, 1.0))) / @SPAN@;
+    float z = c.z - b;
+    float lit;
+    if (soft) {
+        float o = 0.75 / @RES@;
+        lit = 0.25 * (step(z, shadowDepthAt(c.xy + vec2(-o, -o))) + step(z, shadowDepthAt(c.xy + vec2(o, -o)))
+                    + step(z, shadowDepthAt(c.xy + vec2(-o, o))) + step(z, shadowDepthAt(c.xy + vec2(o, o))));
+    } else {
+        lit = step(z, shadowDepthAt(c.xy));
+    }
     lit *= smoothstep(0.0, 0.2, ndl);                 // surfaces turned away from the light are in shade too
     lit = mix(lit, 1.0, smoothstep(0.8, 1.0, edge));  // fade out at the edge of the map
     return mix(vec3(1.0), uShadowTint, (1.0 - lit) * uShadowStr);
 }
+vec3 shadowMul(vec3 wp, vec3 n, float bias) { return shadowCore(wp, n, bias, true); }
+vec3 shadowMulFast(vec3 wp, vec3 n, float bias) { return shadowCore(wp, n, bias, false); }
 )";
-
-static_assert(kSize == 4096 && kSpan == 1200.0f, "update the constants inside kGlsl too");
 
 // Puts the shadow GLSL after the #version line of a shader source.
 inline std::string withShadow(const char* src) {
+    std::string glsl = kGlsl;
+    const auto sub = [&glsl](const std::string& token, const std::string& value) {
+        for (std::size_t p = glsl.find(token); p != std::string::npos; p = glsl.find(token, p + value.size()))
+            glsl.replace(p, token.size(), value);
+    };
+    sub("@SPAN@", std::to_string(kSpan));
+    sub("@RES@", std::to_string((float)kSize));
     std::string out = src;
-    out.insert(out.find('\n') + 1, kGlsl);
+    out.insert(out.find('\n') + 1, glsl);
     return out;
 }
 
@@ -161,6 +175,18 @@ public:
         rlActiveTextureSlot(0);
     }
 
+    // True when the map should be re-rendered this frame (every kUpdateEvery frames, or when it holds nothing yet).
+    bool due() {
+        if (!valid_ || ++frame_ >= kUpdateEvery) { frame_ = 0; return true; }
+        return false;
+    }
+    // Skipped frame: keep last frame's map and matrices (they match each other), just rebind it.
+    void reuse(float strength, Vector3 tint) {
+        strength_ = strength; tint_ = tint;
+        rlActiveTextureSlot(kSlot);
+        rlEnableTexture(fbo_.depth.id);
+        rlActiveTextureSlot(0);
+    }
     // Renders into the shadow map until endPass(). toLight points from the ground toward the sun or moon.
     // Draw the casters between the two calls (with depthMat() for plain meshes).
     void beginPass(Vector3 center, Vector3 toLight, float strength, Vector3 tint) {
@@ -193,15 +219,17 @@ public:
         rlEnableBackfaceCulling();
         EndMode3D();
         EndTextureMode();
+        valid_ = true;
         rlActiveTextureSlot(kSlot);
         rlEnableTexture(fbo_.depth.id);
         rlActiveTextureSlot(0);
     }
     // No light worth casting shadows (the sun and moon are both near the horizon): receivers skip the lookup.
-    void off() { strength_ = 0.0f; }
+    void off() { strength_ = 0.0f; valid_ = false; }
 
 private:
-    bool ready_ = false;
+    bool ready_ = false, valid_ = false;
+    int frame_ = 0;
     RenderTexture2D fbo_{};
     Material depthMat_{}, recvMat_{};
     Locs recvLocs_{};

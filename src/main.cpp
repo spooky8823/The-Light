@@ -629,8 +629,10 @@ int main() {
         {
             shadow::System& sh = shadow::system();
             sh.beginFrame();
-            if (sh.ready() && lightStrength > 0.02f) {
-                const Vector3 shadowTint = sunUp ? Vector3{0.50f, 0.57f, 0.74f} : Vector3{0.60f, 0.66f, 0.85f};
+            const Vector3 shadowTint = sunUp ? Vector3{0.50f, 0.57f, 0.74f} : Vector3{0.60f, 0.66f, 0.85f};
+            if (sh.ready() && lightStrength > 0.02f && !sh.due()) {
+                sh.reuse(lightStrength, shadowTint);                 // between renders, keep the last shadow map
+            } else if (sh.ready() && lightStrength > 0.02f) {
                 sh.beginPass(pos, toLight, lightStrength, shadowTint);
                 chunks.drawShadow(sh.depthMat(), pos, 450.0f);
                 veg::vegetation().beginShadow(pos, animTime);

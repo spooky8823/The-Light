@@ -27,7 +27,7 @@ namespace veg {
 // kTreeHi is where the very first drop in detail happens (full model -> thinned), kTreeNear the last (model -> flat picture).
 inline constexpr float kTreeHi = 65.0f, kTreeMid = 110.0f, kTreeNear = 170.0f;
 inline constexpr float kGrassHi = 30.0f, kGrassMid = 50.0f, kGrassFar = 80.0f, kLitterFar = 80.0f;
-inline constexpr float kShadowCasterR = 150.0f, kLeafDist = 45.0f;   // trees this close to the player cast into the shadow map
+inline constexpr float kShadowCasterR = 115.0f, kShadowLoR = 55.0f, kLeafDist = 45.0f;   // trees this close cast into the shadow map (lo model up to kShadowLoR, sparse beyond)
 inline constexpr int kMaxLeaves = 70;
 inline constexpr float kTreeCell = 7.5f, kGrassCell = 16.0f, kGrassStep = 1.15f;
 
@@ -70,7 +70,7 @@ out vec4 finalColor;
 void main() {
     vec4 t = texture(texture0, uv);
     if (t.a < 0.35) discard;
-    vec3 sm = uGround > 0.5 ? shadowMul(wpos, vec3(0.0, 1.0, 0.0), 0.12) : shadowMul(wpos, uLightDir, 0.35);
+    vec3 sm = uGround > 0.5 ? shadowMulFast(wpos, vec3(0.0, 1.0, 0.0), 0.12) : shadowMul(wpos, uLightDir, 0.35);
     finalColor = vec4(t.rgb * col.rgb * colDiffuse.rgb * sm, 1.0);
 }
 )";
@@ -220,7 +220,7 @@ public:
     }
 
     // Shadow-map pass: call between System::beginPass() and endPass(); chunks' drawTrees() then queues every tree near
-    // the player (the cheaper "lo" model is plenty for a shadow) and endShadow() draws them depth-only.
+    // the player (the cheaper "lo" model close by, the sparse one further out) and endShadow() draws them depth-only.
     void beginShadow(Vector3 focus, float time) {
         if (!ready_) return;
         focus_ = focus;
@@ -231,7 +231,7 @@ public:
     void endShadow() {
         if (!shadowPass_) return;
         shadowPass_ = false;
-        for (int k = 0; k < TREE_KINDS; ++k) flushDepth(trees_[k].lo, treeSway(k));
+        for (int k = 0; k < TREE_KINDS; ++k) { flushDepth(trees_[k].lo, treeSway(k)); flushDepth(trees_[k].sparse, treeSway(k)); }
     }
 
     // time: seconds of game time (stops when paused). Hands the current shadow map to the foliage shader.
@@ -267,7 +267,10 @@ public:
             const float sz = std::max({z0 - focus_.z, 0.0f, focus_.z - z0 - size});
             if (sx * sx + sz * sz > kShadowCasterR * kShadowCasterR) return;
             for (const Tree& t : cv.trees)
-                if (std::hypot(t.pos.x - focus_.x, t.pos.z - focus_.z) < kShadowCasterR) draw(trees_[t.variant].lo, t.xf);
+                {
+                    const float d = std::hypot(t.pos.x - focus_.x, t.pos.z - focus_.z);
+                    if (d < kShadowCasterR) draw(d < kShadowLoR ? trees_[t.variant].lo : trees_[t.variant].sparse, t.xf);
+                }
             return;
         }
         const Vector3 mid{x0 + size / 2, 0, z0 + size / 2};
