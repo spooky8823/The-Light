@@ -779,6 +779,15 @@ int main() {
         // The sun and the moon themselves, far out on the sky dome (additive, so they glow against the sky).
         {
             const float R = 2600.0f;
+            // DrawBillboard() keeps its quad upright in the world, so it squashes when you look up at the sky.
+            // These face the camera squarely, so the sun and moon stay round wherever they are on screen.
+            const Vector3 bbFwd = Vector3Normalize(Vector3Subtract(cam.target, cam.position));
+            const Vector3 bbRight = Vector3Normalize(Vector3CrossProduct(bbFwd, cam.up));
+            const Vector3 bbUp = Vector3CrossProduct(bbRight, bbFwd);
+            const auto faceCamera = [&](const Texture2D& tex, Vector3 at, float size, Color color) {
+                DrawBillboardPro(cam, tex, Rectangle{0, 0, (float)tex.width, (float)tex.height}, at, bbUp,
+                                 Vector2{size, size}, Vector2{size * 0.5f, size * 0.5f}, 0.0f, color);
+            };
             BeginBlendMode(BLEND_ADDITIVE);
             rlDisableDepthMask();                       // layers must not hide each other (that cut the sun's edge)
             if (sunDir.y > -0.08f) {
@@ -789,15 +798,15 @@ int main() {
                 const Color halo = lerpColor(Color{255, 215, 140, 255}, Color{255, 105, 25, 255}, warm);
                 const Color mid = lerpColor(Color{255, 236, 170, 255}, Color{255, 135, 35, 255}, warm);
                 const Color core = lerpColor(Color{255, 248, 225, 255}, Color{255, 170, 55, 255}, warm);
-                DrawBillboard(cam, glow, sp, R * 0.34f * big, Fade(halo, 0.55f * a / 255.0f));
-                DrawBillboard(cam, glow, sp, R * 0.11f * big, Fade(mid, a / 255.0f));
-                DrawBillboard(cam, disc, sp, R * 0.038f * big, Fade(core, a / 255.0f));
+                faceCamera(glow, sp, R * 0.34f * big, Fade(halo, 0.55f * a / 255.0f));
+                faceCamera(glow, sp, R * 0.11f * big, Fade(mid, a / 255.0f));
+                faceCamera(disc, sp, R * 0.038f * big, Fade(core, a / 255.0f));
             }
             if (moonDir.y > -0.08f) {
                 const unsigned char a = (unsigned char)(255 * smooth(-0.08f, 0.1f, moonDir.y));
                 const Vector3 mp = Vector3Add(cam.position, Vector3Scale(moonDir, R));
-                DrawBillboard(cam, glow, mp, R * 0.16f, Color{120, 140, 200, (unsigned char)(a * 0.45f)});
-                DrawBillboard(cam, disc, mp, R * 0.030f, Color{225, 232, 255, a});
+                faceCamera(glow, mp, R * 0.16f, Color{120, 140, 200, (unsigned char)(a * 0.45f)});
+                faceCamera(disc, mp, R * 0.030f, Color{225, 232, 255, a});
             }
             EndBlendMode();
             rlEnableDepthMask();
