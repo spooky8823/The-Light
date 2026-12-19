@@ -224,6 +224,23 @@ public:
         z = pos_.z - nx * s + nz * c;
     }
 
+    // Keep the truck out of obstacles: three circles along its body are pushed out by resolve(x, z, radius), which moves
+    // the circle out of whatever it overlaps and returns true if it did. Scraping a wall also scrubs off speed.
+    template <class F>
+    void collide(F&& resolve) {
+        if (!loaded_) return;
+        const float c = std::cos(yaw_), s = std::sin(yaw_);
+        const float cxl = 0.5f * (bodyMinL_.x + bodyMaxL_.x), r = 0.45f * (bodyMaxL_.x - bodyMinL_.x);
+        const float zl[3] = {bodyMinL_.z + r, 0.5f * (bodyMinL_.z + bodyMaxL_.z), bodyMaxL_.z - r};
+        bool hit = false;
+        for (float lz : zl) {
+            float px = pos_.x + cxl * c + lz * s, pz = pos_.z - cxl * s + lz * c;
+            const float ox = px, oz = pz;
+            if (resolve(px, pz, r)) { pos_.x += px - ox; pos_.z += pz - oz; hit = true; }
+        }
+        if (hit) speed_ *= 0.5f;
+    }
+
     // ---- drawing ----------------------------------------------------------------------------------------
     // tint multiplies the model's texture: use it to match the day/night colour of the world (the model is unlit).
     // depth: when given, draws every part with that material instead (used to render into the shadow map).

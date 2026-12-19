@@ -7,6 +7,7 @@
 #ifndef M_PI
 #define M_PI 3.14159265358979323846
 #endif
+#include "citylayout.hpp"
 #include "roads.hpp"
 
 namespace world {
@@ -62,17 +63,22 @@ inline double corridor(double x, double z) {
 }
 // Fine bumps (a couple of metres). Roads are designed on the ground *without* these: they level them out anyway.
 inline double detail(double x, double z) { return fbm(x * .03, z * .03, 2) * 2.2 + vnoise(x * .17, z * .17) * .3; }
+// The wild mountains are gone from around the spawn: none within 1.5 km of the tower, easing back in until they
+// stand at full height 2.7 km out, as a far backdrop (the climbable mountain is a separate feature, see below).
+inline double wildKeep(double x, double z) { return smooth(1500, 2700, std::hypot(x - TOWER.x, z - TOWER.z)); }
 inline double baseLow(double x, double z) {
     const double c = fbm((x + WOX) * .00055 + 3.1, (z + WOZ) * .00055 - 7.7, 3);
     const double m = smooth(-.25, .25, c);
     double rg = 1 - std::fabs(fbm((x + WOX) * .0011 + 11, (z + WOZ) * .0011 + 5, 4));
     rg *= rg;
-    const double mt = (rg * 430 + fbm(x * .006, z * .006, 3) * 50) * m * (1 - corridor(x, z));
+    const double mt = (rg * 430 + fbm(x * .006, z * .006, 3) * 50) * m * (1 - corridor(x, z)) * wildKeep(x, z);
     return 32 + fbm(x * .0028, z * .0028, 3) * 30 + mt;
 }
 inline double baseH(double x, double z) { return baseLow(x, z) + detail(x, z); }
 // Natural brown patches, 0 (grassy) .. 1 (bare earth). Used by both the terrain colour and the plant scatter.
-inline double bare(double x, double z) { return smooth(0.12, 0.34, fbm(x * .045 + 19, z * .045 - 7, 2)); }
+inline double bare(double x, double z) {
+    return smooth(0.12, 0.34, fbm(x * .045 + 19, z * .045 - 7, 2)) * (1.0 - 0.92 * city::plateau(x, z));   // lawns, not dirt, round the town
+}
 
 // ---- The mountain -----------------------------------------------------------------------------------------
 // The wild mountains are cliff-walled massifs (median slope 39 degrees) that no road could climb, so the world
@@ -99,12 +105,30 @@ inline double lowH(double x, double z) {
     }
     return h;
 }
+// ---- The town ------------------------------------------------------------------------------------------
+// The ground under the town is dead level: the average height of the land there, to the metre. Heights:
+//   terrain T = cityH(); road paving R = T + 0.3 (the usual 0.3 m kerb; the carve then leaves the ground flat)
+//   sidewalks and the petrol forecourt S = R + 0.12, the floor of every building.
+inline double cityH() {
+    static const double H = [] {
+        double sum = 0;
+        int n = 0;
+        for (double x = city::FOOT_X0; x <= city::FOOT_X1; x += 40)
+            for (double z = city::FOOT_Z0; z <= city::FOOT_Z1; z += 40) { sum += lowH(x, z); ++n; }
+        return std::round(sum / n);
+    }();
+    return H;
+}
+inline double cityRoadY() { return cityH() + 0.30; }
+inline double citySidewalkY() { return cityRoadY() + 0.12; }
+
 // The ground as nature made it (no roads).
 inline double naturalH(double x, double z) {
     static const double TH = baseH(0, 0);
     const double dT = std::hypot(x - TOWER.x, z - TOWER.z);
     const double tw = 1 - smooth(24, 58, dT);
-    return lerp(lowH(x, z) + detail(x, z), TH, tw);
+    const double h = lerp(lowH(x, z) + detail(x, z), TH, tw);
+    return lerp(h, cityH(), city::plateau(x, z));
 }
 
 // ---- Roads ------------------------------------------------------------------------------------------------
@@ -179,7 +203,15 @@ inline RoadNet buildRoads() {
 
     // -- valley road: x = valleyX(z) ---------------------------------------------------------------------
     // The tower stands on an escarpment, so the road first traverses down it (traceRoute), then follows the corridor.
-    std::vector<Sample> line = traceRoute(valleyX(-30), -30, valleyX(VALLEY_JOIN_Z), VALLEY_JOIN_Z, DESCENT_GRADE);
+    // It starts as the town's main street: dead straight along x = city::CX from the tower yard through the whole
+    // grid, then heads off across country (heading north at first, so the join is smooth) to rejoin the corridor.
+    std::vector<Sample> line;
+    for (double z = -30; z <= city::MAIN_ROAD_END_Z; z += 3) line.push_back({city::CX, z, 0, 0, 0});
+    {
+        std::vector<Sample> away = traceRoute(city::CX, city::MAIN_ROAD_END_Z, valleyX(VALLEY_JOIN_Z), VALLEY_JOIN_Z,
+                                               DESCENT_GRADE, 10.0, 45.0, 0.0);
+        line.insert(line.end(), away.begin() + 1, away.end());
+    }
     line.push_back({valleyX(VALLEY_JOIN_Z), VALLEY_JOIN_Z, 0, 0, 0});
     for (double z = VALLEY_JOIN_Z + 2; z <= 3560; z += 2) line.push_back({valleyX(z), z, 0, 0, 0});
     line = roads::resample(line, 3.0);
@@ -188,6 +220,7 @@ inline RoadNet buildRoads() {
     std::vector<double> ground(v.size());
     for (std::size_t i = 0; i < v.size(); ++i) { ground[i] = naturalH(v[i].x, v[i].z); v[i].hw = VALLEY_HW; }
     roads::designProfile(v, ground, 80.0, VALLEY_MAX_GRADE, false, 0.0);
+    for (Sample& q : v) q.y = lerp(q.y, cityRoadY(), city::plateau(q.x, q.z));   // exactly road level all through the town
 
     // junction: the valley sample closest to JUNCTION_Z
     std::size_t j = 0;
@@ -242,6 +275,16 @@ inline RoadNet buildRoads() {
 
     out.valley = out.net.add({std::move(v)});
     out.branch = out.net.add({std::move(b)});
+    for (const city::Street& st : city::plan().streets) {         // the town's side streets: straight, level, one road each
+        roads::Road r;
+        const double len = std::hypot(st.x1 - st.x0, st.z1 - st.z0);
+        const int n = std::max(2, (int)std::round(len / ROAD_STEP) + 1);
+        for (int i = 0; i < n; ++i) {
+            const double t = (double)i / (n - 1);
+            r.p.push_back({lerp(st.x0, st.x1, t), lerp(st.z0, st.z1, t), cityRoadY(), st.hw, len * t});
+        }
+        out.net.add(std::move(r));
+    }
     out.net.index();
     return out;
 }
@@ -281,6 +324,14 @@ inline double meshH(double x, double z) {
 }
 
 // What a pedestrian / a vehicle stands on: the paving where there is some, otherwise the terrain.
-inline double walkH(double x, double z) { double y; return roadSurface(x, z, y) ? y : terrainH(x, z); }
-inline double driveH(double x, double z) { double y; return roadSurface(x, z, y) ? y : meshH(x, z); }
+inline double walkH(double x, double z) {
+    double y;
+    if (roadSurface(x, z, y)) return y;
+    return city::onPavement(x, z) ? citySidewalkY() : terrainH(x, z);
+}
+inline double driveH(double x, double z) {
+    double y;
+    if (roadSurface(x, z, y)) return y;
+    return city::onPavement(x, z) ? citySidewalkY() : meshH(x, z);
+}
 } // namespace world

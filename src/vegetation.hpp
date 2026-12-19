@@ -176,6 +176,8 @@ public:
                 const double density = world::smooth(-0.3, 0.25, world::fbm(x * 0.008 + 41, z * 0.008 - 13, 2));
                 if (world::hash2(gx + 917, gz - 311) > 0.2 + 0.75 * density) continue;
                 if (!open(x, z, 32.0)) continue;
+                const double clear = city::clearing(x, z);       // the town and the ground round it are kept free of forest
+                if (clear > 0.0 && world::hash2(gx + 211, gz - 97) < clear) continue;
                 const world::TerrainSample ts = world::terrainSample(x, z);
                 if (ts.road > 0.6 || ts.h > 310) continue;
                 const double sx = world::terrainH(x + 3, z) - ts.h, sz = world::terrainH(x, z + 3) - ts.h;
@@ -375,6 +377,8 @@ private:
                 const double z = cz * (double)kGrassCell + (j + world::hash2(gx + 5000, gz)) * (kGrassCell / n);
                 if (!open(x, z, 6.0)) continue;
                 const double dirt = world::bare(x, z);
+                const double clear = city::clearing(x, z);
+                if (clear > 0.0 && world::hash2(gx + 313, gz + 71) < clear) continue;
                 const bool grassHere = world::hash2(gx - 77, gz + 13) < 0.95 * (1.0 - dirt) + 0.04;
                 // fallen leaves are scattered everywhere, a bit more on bare earth
                 const bool litterHere = world::hash2(gx + 131, gz - 97) < 0.07 + 0.08 * dirt;

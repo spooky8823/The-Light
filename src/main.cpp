@@ -16,6 +16,7 @@
 #include <vector>
 
 #include "character.hpp"
+#include "citymesh.hpp"
 #include "roadmesh.hpp"
 #include "settings.hpp"
 #include "shadow.hpp"
@@ -404,6 +405,7 @@ int main() {
     UnloadImage(discImg);
 
     shadow::system().init();
+    citymesh::town().build();                 // the town: needs the shadow shaders, so it comes after them
     sky::sky().init();
     roadmesh::renderer().init(std::string(GetApplicationDirectory()) + "assets/veg/");
     veg::vegetation().load(std::string(GetApplicationDirectory()) + "assets/veg/");
@@ -538,6 +540,7 @@ int main() {
                     yaw = std::atan2(dir.x, dir.z);
                 }
                 if (haveTruck) truck.pushOut(pos.x, pos.z, 0.35f);      // can't walk through the truck
+                { double bx = pos.x, bz = pos.z; city::resolve(bx, bz, 0.4); pos.x = (float)bx; pos.z = (float)bz; }   // or the buildings
                 if (firstPerson) yaw = camYaw + PI;     // in first person the body always faces where you look
 
                 clip = (mv.x != 0.0f || mv.y != 0.0f)
@@ -576,6 +579,12 @@ int main() {
                     ctl.handbrake = IsKeyDown(KEY_SPACE);
                 }
                 truck.update(dt, ctl);
+                truck.collide([](float& x, float& z, float r) {          // buildings stop the truck too
+                    double bx = x, bz = z;
+                    const bool hit = city::resolve(bx, bz, r);
+                    x = (float)bx; z = (float)bz;
+                    return hit;
+                });
                 const float turned = wrapAngle(truck.yaw() - lastTruckYaw);
                 lastTruckYaw = truck.yaw();
 
@@ -727,12 +736,13 @@ int main() {
             sh.beginFrame();
             if (!IsMouseButtonDown(MOUSE_BUTTON_LEFT)) sh.setPercent(cfg.shadowPercent);   // not while dragging the slider
             veg::vegetation().setWindEnabled(cfg.wind);
-            const Vector3 shadowTint = sunUp ? Vector3{0.50f, 0.57f, 0.74f} : Vector3{0.60f, 0.66f, 0.85f};
+            const Vector3 shadowTint = sunUp ? Vector3{0.56f, 0.60f, 0.72f} : Vector3{0.60f, 0.66f, 0.85f};
             if (sh.enabled() && lightStrength > 0.02f && !sh.due()) {
                 sh.reuse(lightStrength, shadowTint);                 // between renders, keep the last shadow map
             } else if (sh.enabled() && lightStrength > 0.02f) {
                 sh.beginPass(pos, toLight, lightStrength, shadowTint);
                 chunks.drawShadow(sh.depthMat(), pos, 450.0f);
+                citymesh::town().drawShadow(sh.depthMat(), pos);
                 veg::vegetation().beginShadow(pos, animTime);
                 chunks.drawTrees();
                 veg::vegetation().endShadow();
@@ -762,6 +772,7 @@ int main() {
             (unsigned char)((125 + 130 * day) * gB), 255
         };
         chunks.draw(tint);
+        citymesh::town().draw(tint, pos);
         veg::vegetation().begin(pos, cam, tint, animTime);
         chunks.drawTrees();
         veg::vegetation().drawGrass();
@@ -879,6 +890,7 @@ int main() {
     chunks.clear();
     roadmesh::renderer().shutdown();
     veg::vegetation().shutdown();
+    citymesh::town().release();
     shadow::system().shutdown();
     sky::sky().shutdown();
     UnloadTexture(glow);
