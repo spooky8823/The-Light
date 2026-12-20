@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <cctype>
 #include <cmath>
+#include <cstring>
 #include <string>
 #include <vector>
 
@@ -87,6 +88,7 @@ public:
         pos_ = {x, 0.0f, z};
         yaw_ = yaw;
         speed_ = steer_ = steerWheelAngle_ = wheelSpin_ = 0.0f;
+        bump_ = {0, 0}; spin_ = 0.0f;
         for (Door& d : doors_) d.angle = d.target = 0.0f;
         Ground g = sampleGround();
         pos_.y = g.mean;
@@ -102,11 +104,14 @@ public:
         const Ground g = sampleGround();
         const float sinSlope = std::clamp((g.front - g.rear) / wheelBase_, -0.8f, 0.8f);
 
+        const float h01 = health_ / 100.0f;
+        const float power = health_ <= 0.0f ? 0.0f : 0.40f + 0.60f * h01;          // a battered engine pulls less
+        const float topSpeed = kTopSpeed * (0.55f + 0.45f * h01);
         float a = 0.0f;
         if (c.throttle > 0.0f)
-            a = (speed_ >= -0.3f) ? kEngine * c.throttle * (1.0f - std::clamp(speed_ / kTopSpeed, 0.0f, 1.0f)) : kBrake;
+            a = (speed_ >= -0.3f) ? kEngine * power * c.throttle * (1.0f - std::clamp(speed_ / topSpeed, 0.0f, 1.0f)) : kBrake;
         else if (c.throttle < 0.0f)
-            a = (speed_ <= 0.3f) ? kReverse * c.throttle * (1.0f - std::clamp(-speed_ / kTopReverse, 0.0f, 1.0f)) : -kBrake;
+            a = (speed_ <= 0.3f) ? kReverse * power * c.throttle * (1.0f - std::clamp(-speed_ / kTopReverse, 0.0f, 1.0f)) : -kBrake;
         a -= 9.81f * sinSlope;
         speed_ += a * dt;
 
@@ -127,10 +132,17 @@ public:
         float yawRate = speed_ * std::tan(steer_) / wheelBase_;
         const float maxYawRate = kLateralGrip / std::max(std::fabs(speed_), 1.0f);
         yawRate = std::clamp(yawRate, -maxYawRate, maxYawRate);
-        yaw_ = wrapAngle(yaw_ + yawRate * dt);
+        yawRate += pull_ * (1.0f - h01) * std::clamp(speed_ / 15.0f, -1.0f, 1.0f);     // bent steering drags to one side
+        yaw_ = wrapAngle(yaw_ + (yawRate + spin_) * dt);
 
-        pos_.x += std::sin(yaw_) * speed_ * dt;
-        pos_.z += std::cos(yaw_) * speed_ * dt;
+        pos_.x += (std::sin(yaw_) * speed_ + bump_.x) * dt;
+        pos_.z += (std::cos(yaw_) * speed_ + bump_.y) * dt;
+        // after a hit the truck slides sideways for a moment and spins, then the tyres grip again
+        const float grip = std::exp(-2.8f * dt);
+        bump_.x *= grip; bump_.y *= grip;
+        spin_ *= std::exp(-3.5f * dt);
+        if (Vector2LengthSqr(bump_) < 0.0004f) bump_ = {0, 0};
+        if (std::fabs(spin_) < 0.002f) spin_ = 0.0f;
 
         wheelSpin_ = std::fmod(wheelSpin_ + speed_ * dt / wheelRadius_, 2.0f * PI);
 
@@ -224,21 +236,54 @@ public:
         z = pos_.z - nx * s + nz * c;
     }
 
-    // Keep the truck out of obstacles: three circles along its body are pushed out by resolve(x, z, radius), which moves
-    // the circle out of whatever it overlaps and returns true if it did. Scraping a wall also scrubs off speed.
+    // Keep the truck out of obstacles. Three circles along the body are pushed out by resolve(x, z, radius), which moves a
+    // circle out of whatever it overlaps and returns true if it did. Each push becomes a collision: the truck bounces off
+    // along the surface normal (less speed if it hit gently), gets spun if the hit was off-centre, loses health by how
+    // hard it hit, and the body is dented where it touched.
     template <class F>
     void collide(F&& resolve) {
         if (!loaded_) return;
         const float c = std::cos(yaw_), s = std::sin(yaw_);
         const float cxl = 0.5f * (bodyMinL_.x + bodyMaxL_.x), r = 0.45f * (bodyMaxL_.x - bodyMinL_.x);
         const float zl[3] = {bodyMinL_.z + r, 0.5f * (bodyMinL_.z + bodyMaxL_.z), bodyMaxL_.z - r};
-        bool hit = false;
         for (float lz : zl) {
-            float px = pos_.x + cxl * c + lz * s, pz = pos_.z - cxl * s + lz * c;
-            const float ox = px, oz = pz;
-            if (resolve(px, pz, r)) { pos_.x += px - ox; pos_.z += pz - oz; hit = true; }
+            const float cx = pos_.x + cxl * c + lz * s, cz = pos_.z - cxl * s + lz * c;
+            float px = cx, pz = cz;
+            if (!resolve(px, pz, r)) continue;
+            const float dx = px - cx, dz = pz - cz, depth = std::sqrt(dx * dx + dz * dz);
+            if (depth < 1e-5f) continue;
+            const Vector2 n{dx / depth, dz / depth};                       // from the obstacle toward the truck
+            const Vector2 arm{cx - pos_.x, cz - pos_.z};                   // from the truck's centre to the circle
+            pos_.x += dx; pos_.z += dz;
+            const float hitSpeed = impact(n, arm);
+            if (hitSpeed > 1.5f) {
+                // where it touched, in truck-local metres, and which way the surface pushed
+                const float wx = (cx - n.x * r) - pos_.x, wz = (cz - n.y * r) - pos_.z;
+                const Vector3 at{wx * c - wz * s, 0.9f, wx * s + wz * c};
+                const Vector3 nl{n.x * c - n.y * s, 0.0f, n.x * s + n.y * c};
+                dent(at, nl, std::min(0.75f, 0.075f * (hitSpeed - 1.0f)));
+            }
         }
-        if (hit) speed_ *= 0.5f;
+    }
+
+    // ---- damage -----------------------------------------------------------------------------------------
+    float health() const { return health_; }                      // 100 = fine, 0 = wrecked
+    bool wrecked() const { return health_ <= 0.0f; }
+    // The hardest hit since the last call (m/s into the obstacle), for camera shake and, later, crash sounds.
+    float takeImpact() { const float v = impactMax_; impactMax_ = 0.0f; return v; }
+    // Where smoke comes out: the front of the bonnet.
+    Vector3 smokeSource() const { return localToWorld({0.0f, 1.25f, bodyMaxL_.z - 0.9f}); }
+    // Fix the body, put the health back and straighten the steering.
+    void repair() {
+        health_ = 100.0f;
+        bump_ = {0, 0};
+        spin_ = 0.0f;
+        for (std::size_t i = 0; i < orig_.size(); ++i) {
+            if (orig_[i].empty()) continue;
+            Mesh& m = model_.meshes[i];
+            std::memcpy(m.vertices, orig_[i].data(), orig_[i].size() * sizeof(float));
+            UpdateMeshBuffer(m, 0, m.vertices, (int)(orig_[i].size() * sizeof(float)), 0);
+        }
     }
 
     // ---- drawing ----------------------------------------------------------------------------------------
@@ -253,6 +298,8 @@ public:
         // The model has mirrored parts (the passenger door, the left-hand wheels) whose triangles wind the other
         // way, and glTF marks the material double-sided; raylib ignores both, so draw without back-face culling.
         rlDisableBackfaceCulling();
+        const float charred = 1.0f - 0.40f * (1.0f - health_ / 100.0f);       // soot and scorch as the truck takes a beating
+        tint = Color{(unsigned char)(tint.r * charred), (unsigned char)(tint.g * charred), (unsigned char)(tint.b * charred), tint.a};
         for (int i = 0; i < model_.meshCount; ++i) {
             Matrix part = MatrixIdentity();
             const Part& p = parts_[(size_t)i];
@@ -295,6 +342,70 @@ public:
 
 private:
     const Shader* receiver_ = nullptr;
+    // One collision with a surface whose outward normal is n (world xz), touching the truck at arm (from its centre).
+    // Returns how fast the truck was driving into it (0 if it was already moving away).
+    float impact(Vector2 n, Vector2 arm) {
+        const Vector2 fwd{std::sin(yaw_), std::cos(yaw_)};
+        Vector2 v{fwd.x * speed_ + bump_.x, fwd.y * speed_ + bump_.y};
+        const float vn = v.x * n.x + v.y * n.y;
+        if (vn >= -0.05f) return 0.0f;
+        const float k2 = 3.4f;                                          // radius of gyration squared, m^2
+        const float armCross = arm.x * n.y - arm.y * n.x;
+        const float e = 0.38f * std::clamp(-vn / 4.0f, 0.15f, 1.0f);    // gentle touches barely bounce
+        const float j = -(1.0f + e) * vn / (1.0f + armCross * armCross / k2);
+        v.x += n.x * j; v.y += n.y * j;
+        const Vector2 t{-n.y, n.x};                                     // scrape along the surface
+        const float vt = v.x * t.x + v.y * t.y;
+        const float f = std::min(0.30f * j, std::fabs(vt));
+        v.x -= t.x * (vt > 0.0f ? f : -f); v.y -= t.y * (vt > 0.0f ? f : -f);
+        spin_ = std::clamp(spin_ - j * armCross / k2, -3.0f, 3.0f);
+        speed_ = v.x * fwd.x + v.y * fwd.y;                              // what lines up with the wheels stays as speed...
+        bump_ = {v.x - fwd.x * speed_, v.y - fwd.y * speed_};            // ...the rest slides
+        const float hit = -vn;
+        if (hit > 2.0f) health_ = std::max(0.0f, health_ - 0.55f * (hit - 2.0f) * (hit - 2.0f));
+        if (hit > 2.5f && pull_ == 0.0f) pull_ = (std::fmod(std::fabs(arm.x * 7.3f + arm.y * 3.1f), 1.0f) > 0.5f ? 1.0f : -1.0f) * 0.35f;
+        impactMax_ = std::max(impactMax_, hit);
+        return hit;
+    }
+
+    // Pushes the bodywork in around `at` (truck-local metres) against the surface normal n, crumpling it a little.
+    void dent(Vector3 at, Vector3 n, float amount) {
+        if (amount <= 0.0f) return;
+        if (orig_.empty()) {
+            orig_.resize((std::size_t)model_.meshCount);
+            for (int i = 0; i < model_.meshCount; ++i) {
+                const Mesh& m = model_.meshes[i];
+                if (parts_[(std::size_t)i].kind == Kind::Wheel || parts_[(std::size_t)i].kind == Kind::Steering || m.vertices == nullptr) continue;
+                orig_[(std::size_t)i].assign(m.vertices, m.vertices + 3 * m.vertexCount);
+            }
+        }
+        const float reach = 1.6f, cap = 1.05f / kScale;
+        for (int i = 0; i < model_.meshCount; ++i) {
+            if (orig_[(std::size_t)i].empty()) continue;
+            Mesh& m = model_.meshes[i];
+            const std::vector<float>& o = orig_[(std::size_t)i];
+            bool changed = false;
+            for (int k = 0; k < m.vertexCount; ++k) {
+                float* v = &m.vertices[3 * k];
+                const Vector3 q = toLocal({v[0], v[1], v[2]});
+                const float d = Vector3Distance(q, at);
+                if (d >= reach) continue;
+                float w = 1.0f - d / reach;
+                w *= w;
+                unsigned hsh = (unsigned)(k * 2654435761u) ^ (unsigned)(i * 40503u);
+                hsh ^= hsh >> 15; hsh *= 2246822519u; hsh ^= hsh >> 13;
+                const float jag = 0.6f + 0.8f * (float)(hsh & 1023) / 1023.0f;          // uneven, crumpled
+                const float push = amount * w * jag / kScale;                              // in model units
+                v[0] -= n.x * push; v[1] -= n.y * push; v[2] -= n.z * push;
+                const float ox = v[0] - o[3 * (std::size_t)k], oy = v[1] - o[3 * (std::size_t)k + 1], oz = v[2] - o[3 * (std::size_t)k + 2];
+                const float len = std::sqrt(ox * ox + oy * oy + oz * oz);
+                if (len > cap) { const float f = cap / len; v[0] = o[3 * (std::size_t)k] + ox * f; v[1] = o[3 * (std::size_t)k + 1] + oy * f; v[2] = o[3 * (std::size_t)k + 2] + oz * f; }
+                changed = true;
+            }
+            if (changed) UpdateMeshBuffer(m, 0, m.vertices, m.vertexCount * 3 * (int)sizeof(float), 0);
+        }
+    }
+
     enum class Kind { Body, Wheel, Door, Steering };
     struct Part { Kind kind = Kind::Body; int index = -1; };
     struct Wheel { Vector3 center; bool front; bool left; };                  // model units
@@ -515,6 +626,13 @@ private:
     Vector3 origin_{0, 0, 0};
     Vector3 bodyMin_{0, 0, 0}, bodyMax_{0, 0, 0};
     Vector3 bodyMinL_{0, 0, 0}, bodyMaxL_{0, 0, 0};
+    // crash state
+    Vector2 bump_{0, 0};                    // world m/s of sliding that isn't along the wheels
+    float spin_ = 0.0f;                     // extra yaw rate from impacts, rad/s
+    float health_ = 100.0f;
+    float pull_ = 0.0f;                     // steering drag direction/strength once the front end is bent
+    float impactMax_ = 0.0f;
+    std::vector<std::vector<float>> orig_;  // undented vertices, saved at the first dent
     bool haveBody_ = false;
     float driverSide_ = 1.0f;
     float wheelBase_ = 3.0f, track_ = 2.0f, wheelRadius_ = 0.0f, wheelBottom_ = 1e30f;

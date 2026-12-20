@@ -49,6 +49,22 @@ public:
     Chunk& operator=(const Chunk&) = delete;
 
     void drawTrees() const { veg::vegetation().drawChunk(veg_, cx_ * CHUNK_S, cz_ * CHUNK_S, CHUNK_S); }
+    // Pushes a circle out of the tree trunks in this chunk. Returns true if it moved.
+    bool resolveTrees(double& x, double& z, double radius) const {
+        const double x0 = cx_ * CHUNK_S, z0 = cz_ * CHUNK_S;
+        if (x < x0 - radius - 1.5 || x > x0 + CHUNK_S + radius + 1.5 || z < z0 - radius - 1.5 || z > z0 + CHUNK_S + radius + 1.5) return false;
+        bool moved = false;
+        for (const veg::Tree& t : veg_.trees) {
+            const double trunk = std::clamp(0.028 * t.height + 0.12, 0.25, 0.75);
+            const double dx = x - t.pos.x, dz = z - t.pos.z, reach = trunk + radius;
+            const double d2 = dx * dx + dz * dz;
+            if (d2 >= reach * reach || d2 < 1e-9) continue;
+            const double d = std::sqrt(d2), k = (reach - d) / d;
+            x += dx * k; z += dz * k;
+            moved = true;
+        }
+        return moved;
+    }
 
     void draw(Color tint) const {
         shadow::System& sh = shadow::system();
@@ -199,6 +215,11 @@ public:
         for (const auto& entry : chunks_) entry.second->draw(tint);
     }
     void drawTrees() const { for (const auto& entry : chunks_) entry.second->drawTrees(); }
+    bool resolveTrees(double& x, double& z, double radius) const {
+        bool moved = false;
+        for (const auto& entry : chunks_) moved |= entry.second->resolveTrees(x, z, radius);
+        return moved;
+    }
     void drawShadow(const Material& depth, Vector3 centre, float maxDist) const {
         for (const auto& entry : chunks_) {
             const Chunk& c = *entry.second;
@@ -477,6 +498,10 @@ int main() {
     float jYaw = 0.0f;                  // ...and his heading relative to the truck
     float doorCloseTimer = 0.0f;
     float lastTruckYaw = truck.yaw();
+    float shake = 0.0f;                 // camera shake from crashes
+    struct Puff { Vector3 p, v; float age, life, size; };
+    std::vector<Puff> smoke;            // from a damaged engine
+    float smokeDebt = 0.0f;
     float camDrive = 0.0f;              // 0 = camera follows James, 1 = follows the truck
     float camDistDrive = 9.0f;
     float mouseIdle = 0.0f;
@@ -523,6 +548,7 @@ int main() {
                 else camDist = std::clamp(camDist - GetMouseWheelMove() * 0.6f, 2.5f, 16.0f);
             }
             if (IsKeyPressed(KEY_T)) fast = !fast;
+            if (haveTruck && IsKeyPressed(KEY_R) && (ride != Ride::OnFoot || Vector3Distance(pos, truck.position()) < 7.0f)) truck.repair();   // free for now
 
             if (ride == Ride::OnFoot) {
                 Vector2 mv{
@@ -579,12 +605,14 @@ int main() {
                     ctl.handbrake = IsKeyDown(KEY_SPACE);
                 }
                 truck.update(dt, ctl);
-                truck.collide([](float& x, float& z, float r) {          // buildings stop the truck too
+                truck.collide([&chunks](float& x, float& z, float r) {   // buildings and tree trunks stop the truck too
                     double bx = x, bz = z;
-                    const bool hit = city::resolve(bx, bz, r);
+                    bool hit = city::resolve(bx, bz, r);
+                    hit |= chunks.resolveTrees(bx, bz, r);
                     x = (float)bx; z = (float)bz;
                     return hit;
                 });
+                shake = std::min(0.6f, shake + truck.takeImpact() * 0.035f);
                 const float turned = wrapAngle(truck.yaw() - lastTruckYaw);
                 lastTruckYaw = truck.yaw();
 
@@ -716,6 +744,27 @@ int main() {
             cam.fovy = 60;
         }
 
+        if (shake > 0.004f) {                                           // crash shake
+            const float t = (float)GetTime() * 60.0f;
+            const Vector3 off{std::sin(t * 1.7f) * shake * 0.12f, std::sin(t * 2.3f + 1.0f) * shake * 0.10f, std::sin(t * 1.3f + 2.0f) * shake * 0.12f};
+            cam.position = Vector3Add(cam.position, off);
+            cam.target = Vector3Add(cam.target, off);
+        }
+        if (!paused) {
+            shake *= std::exp(-5.0f * GetFrameTime());
+            const float dts = GetFrameTime();
+            if (haveTruck && truck.health() < 50.0f) {                  // a hurt engine steams; a wrecked one smokes heavily
+                smokeDebt += dts * (50.0f - truck.health()) * 0.5f;
+                while (smokeDebt >= 1.0f) {
+                    smokeDebt -= 1.0f;
+                    const auto rnd = []() { return (float)GetRandomValue(-100, 100) / 100.0f; };
+                    smoke.push_back({truck.smokeSource(), {rnd() * 0.5f, 1.6f + 0.6f * rnd(), rnd() * 0.5f}, 0.0f, 2.2f + 0.8f * rnd(), 0.5f});
+                }
+            }
+            for (Puff& q : smoke) { q.age += dts; q.p = Vector3Add(q.p, Vector3Scale(q.v, dts)); q.v.x += 0.25f * dts; q.size = 0.5f + 1.9f * q.age / q.life; }
+            smoke.erase(std::remove_if(smoke.begin(), smoke.end(), [](const Puff& q) { return q.age >= q.life; }), smoke.end());
+        }
+
         BeginDrawing();
         if (!paused) animTime += GetFrameTime();
 
@@ -784,6 +833,19 @@ int main() {
             (unsigned char)((160 + 95 * day) * gB), 255
         };
         if (haveTruck) truck.draw(jamesTint);      // unlit like James, so it gets the same night brightening
+        if (!smoke.empty()) {
+            const Vector3 sFwd = Vector3Normalize(Vector3Subtract(cam.target, cam.position));
+            const Vector3 sUp = Vector3CrossProduct(Vector3Normalize(Vector3CrossProduct(sFwd, cam.up)), sFwd);
+            const float hurt = haveTruck ? truck.health() / 50.0f : 1.0f;      // white steam -> black smoke as health drops
+            const unsigned char grey = (unsigned char)(60 + 150 * std::clamp(hurt, 0.0f, 1.0f));
+            rlDisableDepthMask();
+            for (const Puff& q : smoke) {
+                const float life = 1.0f - q.age / q.life;
+                DrawBillboardPro(cam, glow, Rectangle{0, 0, (float)glow.width, (float)glow.height}, q.p, sUp, Vector2{q.size, q.size},
+                                 Vector2{q.size * 0.5f, q.size * 0.5f}, 0.0f, Color{grey, grey, grey, (unsigned char)(150 * life * std::min(1.0f, q.age * 3.0f))});
+            }
+            rlEnableDepthMask();
+        }
         if (ride != Ride::OnFoot) james.drawAttached(truck.bodyMatrix(), jLocal, jYaw, jamesTint, firstPerson);
         else james.draw(pos, yaw, jamesTint, firstPerson);
 
@@ -851,6 +913,12 @@ int main() {
             10, 10, 18, RAYWHITE);
         DrawText(TextFormat("Light bearing: %.0f m   (%s view)", Vector3Distance(pos, lp), firstPerson ? "first-person" : "third-person"),
             10, 34, 18, GOLD);
+        if (haveTruck && (ride != Ride::OnFoot || Vector3Distance(pos, truck.position()) < 12.0f)) {
+            const float hp = truck.health();
+            const Color c = hp > 60.0f ? Color{120, 230, 140, 255} : (hp > 25.0f ? GOLD : Color{240, 90, 80, 255});
+            DrawText(TextFormat("Truck condition: %.0f%%%s", hp, truck.wrecked() ? "  (wrecked)" : ""), 10, 58, 18, c);
+            if (hp < 99.5f) DrawText("[R] repair (free for now)", 10, 80, 16, Color{200, 200, 200, 255});
+        }
 
         if (haveTruck && !paused) {
             const char* prompt = nullptr;
