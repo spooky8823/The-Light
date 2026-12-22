@@ -179,6 +179,7 @@ inline Image signs() {
     signCell(a, 10, "LAUNDRY", Color{60, 148, 200, 255}, WHITE, WHITE);
     signCell(a, 11, "BARBER", Color{210, 210, 210, 255}, Color{190, 40, 40, 255}, Color{40, 60, 150, 255});
     signCell(a, 12, "PETROL", Color{250, 206, 20, 255}, Color{200, 30, 30, 255}, Color{200, 30, 30, 255});
+    signCell(a, 14, "EXIT", Color{20, 120, 60, 255}, WHITE, WHITE);
     // price board
     const int ox = (13 % kSignCols) * kSignW, oy = (13 / kSignCols) * kSignH;
     ImageDrawRectangle(&a, ox, oy, kSignW, kSignH, Color{24, 24, 30, 255});
@@ -290,6 +291,28 @@ private:
     std::vector<Out> out_;
 };
 
+// ---- placeholder interiors ---------------------------------------------------------------------------------------
+// Behind every door is, for now, an empty plot of grass inside four plain walls (the real interiors come later). Each
+// kind of building has its own room, far out of sight at (60000 + 200 * kind, 0). The door is in the south wall.
+struct RoomSize { float w, d, h; };
+inline RoomSize roomSize(int kind) {
+    static const RoomSize s[city::ROOM_COUNT] = {{11, 9, 3.2f}, {16, 11, 3.4f}, {20, 15, 3.6f}, {36, 24, 4.5f}, {50, 28, 8.0f}, {10, 14, 3.5f}};
+    return s[kind];
+}
+inline Vector2 roomOrigin(int kind) { return {60000.0f + 200.0f * kind, 0.0f}; }
+inline Vector3 roomSpawn(int kind) { const RoomSize r = roomSize(kind); const Vector2 o = roomOrigin(kind); return {o.x, 0.0f, o.y - r.d * 0.5f + 2.2f}; }
+// keeps a point inside the walls
+inline void roomClamp(int kind, float& x, float& z) {
+    const RoomSize r = roomSize(kind); const Vector2 o = roomOrigin(kind);
+    x = std::clamp(x, o.x - r.w * 0.5f + 0.5f, o.x + r.w * 0.5f - 0.5f);
+    z = std::clamp(z, o.y - r.d * 0.5f + 0.4f, o.y + r.d * 0.5f - 0.5f);
+}
+// standing near the exit door?
+inline bool nearRoomExit(int kind, float x, float z) {
+    const RoomSize r = roomSize(kind); const Vector2 o = roomOrigin(kind);
+    return std::fabs(x - o.x) < 2.2f && z < o.y - r.d * 0.5f + 3.2f;
+}
+
 // ---- the town ---------------------------------------------------------------------------------------------------
 class Town {
 public:
@@ -304,11 +327,17 @@ public:
         slabSides(b, plan.petrol.apron, S);
         slabTop(b, plan.petrol.apron, S, T_FORECOURT, 4.0);
         for (const city::Building& bl : plan.buildings) building(b, bl, S);
-        building(b, plan.petrol.store, S);
+        if (plan.petrol.hasStore) building(b, plan.petrol.store, S);
         petrol(b, plan.petrol, S);
         for (const city::Lamp& l : plan.lamps) lamp(b, l, R, S);
         b.finish();
         for (auto& o : b.meshes()) meshes_.push_back({o.tex, o.mesh});
+        for (int kind = 0; kind < city::ROOM_COUNT; ++kind) {              // the placeholder rooms
+            Builder rb;
+            room(rb, kind);
+            rb.finish();
+            for (auto& o : rb.meshes()) rooms_[kind].push_back({o.tex, o.mesh});
+        }
         for (int t = 0; t < T_COUNT; ++t) {
             mats_[t] = LoadMaterialDefault();
             mats_[t].maps[MATERIAL_MAP_DIFFUSE].texture = tex_[t];
@@ -325,6 +354,7 @@ public:
         UnloadMaterial(tmp);
         for (Material& m : mats_) { m.shader = plain; m.maps[MATERIAL_MAP_DIFFUSE].texture = Texture2D{}; UnloadMaterial(m); }
         for (auto& m : meshes_) UnloadMesh(m.mesh);
+        for (auto& list : rooms_) { for (auto& m : list) UnloadMesh(m.mesh); list.clear(); }
         for (Texture2D& t : tex_) if (t.id > 0) UnloadTexture(t);
         meshes_.clear();
         built_ = false;
@@ -343,6 +373,14 @@ public:
         if (!built_ || far(focus)) return;
         for (const auto& m : meshes_)
             if (m.tex != T_PAVING && m.tex != T_FORECOURT && m.tex != T_LAWN) DrawMesh(m.mesh, depth, MatrixIdentity());
+    }
+    // The inside of a building, for now just grass and four walls.
+    void drawRoom(int kind, Color tint) {
+        if (!built_) return;
+        rlDisableBackfaceCulling();
+        for (Material& m : mats_) m.maps[MATERIAL_MAP_DIFFUSE].color = tint;
+        for (const auto& m : rooms_[kind]) DrawMesh(m.mesh, mats_[m.tex], MatrixIdentity());
+        rlEnableBackfaceCulling();
     }
     bool built() const { return built_; }
 
@@ -565,6 +603,22 @@ private:
         b.sign(city::S_PETROL, p.canopyCx, p.canopyCz - p.canopyHz, {0, 0, -1}, 5.0, S + p.canopyY - 0.5, 0.65, 0.07);   // on the canopy edge
     }
 
+    void room(Builder& b, int kind) {
+        const RoomSize r = roomSize(kind);
+        const Vector2 o = roomOrigin(kind);
+        const float x0 = o.x - r.w * 0.5f, x1 = o.x + r.w * 0.5f, z0 = o.y - r.d * 0.5f, z1 = o.y + r.d * 0.5f, h = r.h;
+        const Color wallc{226, 216, 196, 255};
+        b.quad(T_LAWN, {x0 - 6, 0, z0 - 6}, {x1 + 6, 0, z0 - 6}, {x1 + 6, 0, z1 + 6}, {x0 - 6, 0, z1 + 6}, {0, 0}, {(x1 - x0 + 12) / 4, 0},
+               {(x1 - x0 + 12) / 4, (z1 - z0 + 12) / 4}, {0, (z1 - z0 + 12) / 4}, {0, 1, 0}, WHITE);
+        b.quadSolid({x0, 0, z0}, {x1, 0, z0}, {x1, h, z0}, {x0, h, z0}, {0, 0, 1}, wallc, 0.9f, 1.0f);     // south (the door)
+        b.quadSolid({x1, 0, z1}, {x0, 0, z1}, {x0, h, z1}, {x1, h, z1}, {0, 0, -1}, wallc, 0.9f, 1.0f);    // north
+        b.quadSolid({x0, 0, z1}, {x0, 0, z0}, {x0, h, z0}, {x0, h, z1}, {1, 0, 0}, wallc, 0.9f, 1.0f);     // west
+        b.quadSolid({x1, 0, z0}, {x1, 0, z1}, {x1, h, z1}, {x1, h, z0}, {-1, 0, 0}, wallc, 0.9f, 1.0f);    // east
+        const float dz = z0 + 0.03f;                                                                          // the door and its sign
+        b.quadSolid({o.x - 0.6f, 0, dz}, {o.x + 0.6f, 0, dz}, {o.x + 0.6f, 2.2f, dz}, {o.x - 0.6f, 2.2f, dz}, {0, 0, 1}, Color{92, 62, 40, 255});
+        b.sign(14, o.x, z0, {0, 0, 1}, 1.3, 2.35, 0.45, 0.04);
+    }
+
     void lamp(Builder& b, const city::Lamp& l, double R, double S) {
         (void)R;
         const Color pole{44, 48, 52, 255}, head{236, 230, 196, 255};
@@ -579,6 +633,7 @@ private:
     Texture2D tex_[T_COUNT]{};
     Material mats_[T_COUNT]{};
     std::vector<M> meshes_;
+    std::vector<M> rooms_[city::ROOM_COUNT];
     float base_ = 0.0f;
     bool built_ = false;
 };

@@ -70,6 +70,7 @@ struct Building {
 };
 struct Lamp { double x, z; int facing; };            // facing: which way the arm reaches (0 +x, 1 +z, 2 -x, 3 -z)
 struct Petrol {
+    bool hasStore = false;                           // the procedural store is gone: the Brightwood Store model stands there now
     Rect apron;                                      // the paved forecourt
     double canopyCx, canopyCz, canopyHx, canopyHz, canopyY;
     std::vector<Rect> pumps;                         // pump bodies
@@ -78,11 +79,49 @@ struct Petrol {
     double poleX, poleZ;                             // price sign
     Building store;
 };
+// ---- real models (GLB files in assets/models) ---------------------------------------------------------------
+enum ModelId { M_HOUSE = 0, M_APARTMENT, M_STORE, M_SCHOOL, M_FACTORY, M_STREET, M_BENCH, MODEL_COUNT };
+enum RoomKind { R_HOUSE = 0, R_APARTMENT, R_STORE, R_SCHOOL, R_FACTORY, R_SHOP, ROOM_COUNT };
+struct ModelDef {
+    const char* file;
+    const char* enterText;      // shown at the door: "[E] <text>"
+    float scale;                // metres per model unit (the GLBs come in all sorts of units)
+    float baseRaw;              // model-unit height of the floor (some models float above their origin)
+    int front;                  // which way the entrance faces in the model's own space: 0 +x, 1 +z, 2 -x, 3 -z
+    double sx, sz;              // footprint size in metres (before rotating)
+    double zx0, zz0, zx1, zz1;  // door zone, in metres relative to the footprint centre (before rotating); empty if zx1 <= zx0
+    int room;                   // interior the door leads to
+};
+// Measured from the models themselves (see tools/ and the notes in the commit). The school is shrunk so the campus fits a block.
+inline const ModelDef kModels[MODEL_COUNT] = {
+    /* house     */ {"american_house.glb", "Enter the house", 1.0f, 0.0f, 1, 9.69, 7.77, 1.125, 3.085, 4.125, 5.485, R_HOUSE},
+    /* apartment */ {"apartment_home.glb", "Enter the apartments", 0.1f, 1.0f, 1, 18.78, 11.26, -7.99, 4.363, 8.01, 6.263, R_APARTMENT},
+    /* store     */ {"brightwood_store_low_poly.glb", "Enter the store", 0.001f, 986.52f, 0, 22.44, 20.76, 8.826, -3.244, 12.426, 0.357, R_STORE},
+    /* school    */ {"school.glb", "Enter the school", 0.6f, 0.0f, 1, 155.68 * 0.6, 113.12 * 0.6, -12.31 * 0.6, 41.08 * 0.6, 14.69 * 0.6, 53.08 * 0.6, R_SCHOOL},
+    /* factory   */ {"factory.glb", "Enter the factory", 1.0f, 0.0f, 1, 80.49, 43.47, -27.735, 17.915, 0.265, 22.915, R_FACTORY},
+    /* street    */ {"street_side.glb", "Enter the shop", 1.0f, 0.0f, 0, 20.33, 66.09, 7.015, -30.405, 11.315, 30.595, R_SHOP},
+    /* bench     */ {"public_bench.glb", nullptr, 2.3f, 0.0f, 1, 1.79, 0.86, 0, 0, 0, 0, R_HOUSE},
+};
+struct ModelPlacement {
+    int model;
+    double x, z;                // world position of the footprint centre
+    int facing;                 // which way the entrance faces in the world
+    float tr, tg, tb;           // tint (1 = as modelled)
+    Rect box;                   // footprint in the world
+};
+struct Door {
+    Rect zone;                  // stand in here and press E
+    int model;
+    int facing;                 // outward direction of the entrance
+    double exitX, exitZ;        // where you reappear when you come back out
+};
 struct Plan {
     std::vector<Street> streets;                     // everything except the main street (the valley road)
     std::vector<Rect> blocks;                        // sidewalk slabs
     std::vector<char> blockLawn;                     // parallel to blocks: 1 = lawn in the middle (houses), 0 = paved all over
     std::vector<Building> buildings;
+    std::vector<ModelPlacement> models;
+    std::vector<Door> doors;
     std::vector<Lamp> lamps;
     Petrol petrol;
     std::vector<Rect> blockers;                      // collision boxes
@@ -96,6 +135,11 @@ inline double h01(int a, int b, int c = 0) {          // deterministic hash in [
 }
 
 inline Rect boundsOf(const Building& b) { return {b.cx - b.hx, b.cz - b.hz, b.cx + b.hx, b.cz + b.hz}; }
+
+inline void quarterTurns(int k, double& x, double& z) {      // rotate (x, z) so that direction d becomes d + k
+    for (int i = 0; i < (k & 3); ++i) { const double nx = -z; z = x; x = nx; }
+}
+inline const double kDirX[4] = {1, 0, -1, 0}, kDirZ[4] = {0, 1, 0, -1};
 
 namespace detail {
 
@@ -138,6 +182,32 @@ inline void lots(double lo, double hi, double wMin, double wMax, double gap, int
         at += w + gap;
         ++n;
     }
+}
+
+// Puts a model on the map with its footprint centre at (x, z), its entrance toward `facing`.
+inline void place(Plan& p, int model, double x, double z, int facing, float tr = 1.0f, float tg = 1.0f, float tb = 1.0f) {
+    const ModelDef& d = kModels[model];
+    const int k = (facing - d.front) & 3;
+    ModelPlacement m{model, x, z, facing, tr, tg, tb, {}};
+    double hx = 0.5 * d.sx, hz = 0.5 * d.sz;
+    if (k & 1) std::swap(hx, hz);
+    m.box = {x - hx, z - hz, x + hx, z + hz};
+    p.models.push_back(m);
+    if (d.zx1 > d.zx0) {
+        double ax = d.zx0, az = d.zz0, bx = d.zx1, bz = d.zz1;
+        quarterTurns(k, ax, az); quarterTurns(k, bx, bz);
+        Door dr{};
+        dr.zone = {x + std::min(ax, bx), z + std::min(az, bz), x + std::max(ax, bx), z + std::max(az, bz)};
+        dr.model = model;
+        dr.facing = facing;
+        const double mx = 0.5 * (dr.zone.x0 + dr.zone.x1), mz = 0.5 * (dr.zone.z0 + dr.zone.z1);
+        dr.exitX = mx + kDirX[facing & 3] * 1.5;
+        dr.exitZ = mz + kDirZ[facing & 3] * 1.5;
+        p.doors.push_back(dr);
+    }
+}
+inline bool overlaps(const Rect& a, const Rect& b, double pad = 0.0) {
+    return a.x0 < b.x1 + pad && a.x1 > b.x0 - pad && a.z0 < b.z1 + pad && a.z1 > b.z0 - pad;
 }
 
 }  // namespace detail
@@ -243,6 +313,71 @@ inline Plan makePlan() {
         pt.store.tr = pt.store.tg = pt.store.tb = 1.0;
     }
 
+    // -- the real models ------------------------------------------------------------------------------------------
+    {
+        using namespace detail;
+        std::vector<Rect> reserved;                                       // what the big models take from the procedural town
+        auto block = [&](int k, int j) { return Rect{avenueX(k) + edgeOf(k), crossZ(j) + HW, avenueX(k + 1) - edgeOf(k + 1), crossZ(j + 1) - HW}; };
+        auto centre = [](const Rect& r, double& cx, double& cz) { cx = 0.5 * (r.x0 + r.x1); cz = 0.5 * (r.z0 + r.z1); };
+        auto add = [&](int model, double x, double z, int facing, float tr = 1, float tg = 1, float tb = 1) {
+            const size_t before = p.models.size();
+            place(p, model, x, z, facing, tr, tg, tb);
+            if (p.models.size() > before) reserved.push_back(p.models.back().box);
+        };
+        double cx, cz;
+        // the school fills the north-east block (front toward the cross street to its south), the factory the north-west one
+        centre(block(3, 2), cx, cz);
+        add(M_SCHOOL, cx, cz, 3);
+        centre(block(0, 2), cx, cz);
+        add(M_FACTORY, cx, 332.9, 3);
+        // a long row of shops on each side of the main street, in the middle block row: the facade stands on the building line
+        const double lineW = avenueX(2) - MAIN_HW - SIDEWALK, lineE = avenueX(2) + MAIN_HW + SIDEWALK;
+        add(M_STREET, lineW - 6.715, 250.0, 0);        // facing the road: east
+        add(M_STREET, lineE + 6.715, 250.0, 2);        // and its twin across the street, facing west
+        // the Brightwood Store is the petrol station's shop, its porch toward the pumps
+        p.petrol.hasStore = false;
+        add(M_STORE, 70.0, 66.0, 2);
+
+        // procedural buildings that the big models cover are removed
+        std::vector<Building> kept;
+        for (const Building& bl : p.buildings) {
+            bool hit = false;
+            for (const Rect& r : reserved) if (overlaps(boundsOf(bl), r, 0.5)) { hit = true; break; }
+            if (!hit) kept.push_back(bl);
+        }
+        p.buildings.clear();
+        // what is left: houses become American houses, big enough apartment lots get a townhouse row
+        for (const Building& bl : kept) {
+            const bool alongX = bl.front == 1 || bl.front == 3;
+            const double along = alongX ? 2 * bl.hx : 2 * bl.hz, depth = alongX ? 2 * bl.hz : 2 * bl.hx;
+            if (bl.kind == HOUSE) {
+                static const float tints[6][3] = {{1.0f, 1.0f, 1.0f}, {1.0f, 0.93f, 0.78f}, {0.82f, 0.90f, 1.0f}, {0.84f, 0.96f, 0.84f}, {1.0f, 0.86f, 0.86f}, {0.93f, 0.90f, 0.84f}};
+                const int t = (int)(bl.seed % 6);
+                place(p, M_HOUSE, bl.cx, bl.cz, bl.front, tints[t][0], tints[t][1], tints[t][2]);
+            } else if (bl.kind == APARTMENT && along >= 19.6 && depth >= 11.8) {
+                const ModelDef& d = kModels[M_APARTMENT];
+                const double half = 0.5 * depth, mHalf = 0.5 * d.sz;                       // slide the row to the lot's front edge
+                const double sx = bl.cx + kDirX[bl.front] * (half - mHalf), sz = bl.cz + kDirZ[bl.front] * (half - mHalf);
+                place(p, M_APARTMENT, sx, sz, bl.front);
+            } else {
+                p.buildings.push_back(bl);
+            }
+        }
+        // benches along the sidewalks, facing the traffic
+        for (int k = 0; k < AVENUES; ++k)
+            for (int j = 0; j + 1 < CROSS; ++j) {
+                const double z = crossZ(j) + 50.0;
+                for (int side = -1; side <= 1; side += 2) {
+                    const double x = avenueX(k) + side * (edgeOf(k) + 1.0);
+                    const Rect probe{x - 1, z - 1, x + 1, z + 1};
+                    bool blocked = false;
+                    for (const Rect& r : reserved) if (overlaps(probe, r)) blocked = true;
+                    for (const ModelPlacement& m : p.models) if (m.model != M_BENCH && overlaps(probe, m.box)) blocked = true;
+                    if (!blocked) place(p, M_BENCH, x, z, side < 0 ? 0 : 2);      // seat faces the road
+                }
+            }
+    }
+
     // -- street lamps along the sidewalks --------------------------------------------------------------------
     const double lampStep = 40.0;
     auto nearCross = [&](double z) { for (int j = 0; j < CROSS; ++j) if (std::fabs(z - crossZ(j)) < HW + 4.0) return true; return false; };
@@ -263,7 +398,6 @@ inline Plan makePlan() {
 
     // -- collision boxes -------------------------------------------------------------------------------------
     for (const Building& bl : p.buildings) p.blockers.push_back(boundsOf(bl));
-    p.blockers.push_back(boundsOf(p.petrol.store));
     for (const Rect& r : p.petrol.pillars) p.blockers.push_back(r);
     for (const Rect& r : p.petrol.pumps) p.blockers.push_back(r);
     p.blockers.push_back({p.petrol.poleX - 0.3, p.petrol.poleZ - 0.3, p.petrol.poleX + 0.3, p.petrol.poleZ + 0.3});
@@ -278,9 +412,14 @@ inline const Plan& plan() {
 // ---- queries ---------------------------------------------------------------------------------------------
 
 // Pushes a circle (x, z, radius) out of every building. Returns true if it moved.
+inline std::vector<Rect>& modelBlockers() {          // footprints of the real models, filled in when they are loaded
+    static std::vector<Rect> v;
+    return v;
+}
 inline bool resolve(double& x, double& z, double radius) {
     bool moved = false;
-    for (const Rect& r : plan().blockers) {
+    for (int pass = 0; pass < 2; ++pass)
+    for (const Rect& r : (pass == 0 ? plan().blockers : modelBlockers())) {
         if (x < r.x0 - radius || x > r.x1 + radius || z < r.z0 - radius || z > r.z1 + radius) continue;
         const double qx = std::clamp(x, r.x0, r.x1), qz = std::clamp(z, r.z0, r.z1);
         double dx = x - qx, dz = z - qz;

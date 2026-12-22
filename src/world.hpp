@@ -324,12 +324,17 @@ inline double meshH(double x, double z) {
 }
 
 // What a pedestrian / a vehicle stands on: the paving where there is some, otherwise the terrain.
+// While James is inside one of the placeholder interiors there is no terrain: the floor is flat.
+inline bool g_inRoom = false;
+inline double roomFloorY = 0.0;
 inline double walkH(double x, double z) {
+    if (g_inRoom) return roomFloorY;
     double y;
     if (roadSurface(x, z, y)) return y;
     return city::onPavement(x, z) ? citySidewalkY() : terrainH(x, z);
 }
 inline double driveH(double x, double z) {
+    if (g_inRoom) return roomFloorY;
     double y;
     if (roadSurface(x, z, y)) return y;
     return city::onPavement(x, z) ? citySidewalkY() : meshH(x, z);

@@ -111,6 +111,7 @@ uniform sampler2D texture0; uniform vec4 colDiffuse;
 out vec4 finalColor;
 void main() {
     vec4 c = texture(texture0, uv) * colDiffuse * col;
+    if (c.a < 0.2) discard;
     finalColor = vec4(c.rgb * shadowMul(wpos, wnor, 0.12), c.a);
 }
 )";
